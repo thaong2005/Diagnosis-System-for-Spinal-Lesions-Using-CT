@@ -33,9 +33,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import numpy as np
+import pydicom
 import SimpleITK as sitk
 
-from spinal_ct.ct_io import list_ct_series, load_ct, slugify
+from spinal_ct.ct_io import _NON_DICOM_EXTENSIONS, list_ct_series, load_ct, slugify
 from spinal_ct.localization import LEVELS, AOSPINE_TARGET_LEVELS
 from spinal_ct.body_region import (
     propose_plane,
@@ -58,6 +59,7 @@ from spinal_ct.aospine_rules import rank_and_classify_spine
 
 AOSPINE_6CLASSES = ['A1', 'A3', 'A4', 'B2', 'B3', 'C']
 AOSPINE_GROUPS = ['A', 'B', 'C']
+DEFAULT_RAW_CATEGORIES = ('A1', 'A3', 'A4', 'B2', 'B3', 'C', 'No fracture')
 
 
 def strip_accents(text: str) -> str:
@@ -338,6 +340,7 @@ def load_ground_truth_map(gt_path: Path) -> dict[str, dict[str, Any]]:
 
             stt = _clean(r.get('STT', ''))
             name = _clean(r.get('Tên', ''))
+            birth_year = _clean(r.get('Năm sinh', ''))
             raw_lvl = _clean(r.get('Đốt gãy', ''))
             raw_cls = _clean(r.get('phân loại', ''))
             pid = _clean(r.get('ID', ''))
@@ -348,6 +351,7 @@ def load_ground_truth_map(gt_path: Path) -> dict[str, dict[str, Any]]:
             entry = {
                 'stt': stt,
                 'name': name,
+                'birth_year': birth_year,
                 'patient_id': pid,
                 'true_level': normalize_level_name(raw_lvl),
                 'true_levels': parse_levels(raw_lvl),
@@ -362,6 +366,64 @@ def load_ground_truth_map(gt_path: Path) -> dict[str, dict[str, Any]]:
                 gt_map[pid] = entry
 
     return gt_map
+
+
+def _read_series_patient_identity(p_dir: Path, series_uid: str) -> tuple[str, str]:
+    """Read (PatientID, birth_year) from one DICOM slice matching series_uid (Phase 2 only)."""
+    if not p_dir.is_dir() or not series_uid:
+        return '', ''
+    for candidate in p_dir.rglob('*'):
+        if not candidate.is_file() or candidate.suffix.lower() in _NON_DICOM_EXTENSIONS:
+            continue
+        try:
+            ds = pydicom.dcmread(
+                candidate,
+                stop_before_pixels=True,
+                specific_tags=['Modality', 'SeriesInstanceUID', 'PatientID', 'PatientBirthDate'],
+            )
+        except Exception:
+            continue
+        if getattr(ds, 'Modality', '') != 'CT':
+            continue
+        if str(getattr(ds, 'SeriesInstanceUID', '')) != series_uid:
+            continue
+        pid = re.sub(r'\s+', ' ', str(getattr(ds, 'PatientID', '') or '').replace('\xa0', ' ')).strip()
+        birth = str(getattr(ds, 'PatientBirthDate', '') or '').strip()[:4]
+        return pid, birth
+    return '', ''
+
+
+def match_ground_truth_entry(
+    clean_slug: str,
+    gt_map: dict[str, dict[str, Any]],
+    *,
+    dicom_patient_id: str = '',
+    allow_fuzzy: bool = True,
+) -> dict[str, Any] | None:
+    """Match a patient to CSV ground truth in Phase 2, using DICOM PatientID to disambiguate duplicates."""
+    dcm_pid = re.sub(r'\s+', ' ', str(dicom_patient_id or '').replace('\xa0', ' ')).strip()
+    if dcm_pid and dcm_pid in gt_map:
+        return gt_map[dcm_pid]
+
+    def _id_compatible(entry: dict[str, Any]) -> bool:
+        entry_pid = str(entry.get('patient_id') or '').strip()
+        if dcm_pid and entry_pid and dcm_pid != entry_pid:
+            return False
+        return True
+
+    cand = gt_map.get(clean_slug)
+    if cand is not None and _id_compatible(cand):
+        return cand
+
+    if allow_fuzzy:
+        for k, v in gt_map.items():
+            name_slug = strip_accents(v.get('name', '')).replace(' ', '').lower()
+            if k != name_slug or not name_slug:
+                continue
+            if (k in clean_slug or clean_slug in k) and _id_compatible(v):
+                return v
+
+    return None
 
 
 def resolve_oof_fold_for_patient(
@@ -547,6 +609,7 @@ def run_batch_diagnosis(
     output_path: Path | str | None = None,
     raw_root: Path | str = ROOT / 'data/raw',
     output_root: Path | str = ROOT / 'data/output',
+    categories: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Run batch diagnosis in Production mode or strict 5-Fold Out-Of-Fold (OOF) mode."""
     import spinal_ct.morphometry as morph_mod
@@ -567,7 +630,7 @@ def run_batch_diagnosis(
         morph_mod._INFERENCE_ENGINE = None
         morph_mod._PROTOTYPE_BANK = None
 
-    raw_categories = ['A1', 'A3', 'A4', 'B2', 'B3', 'C']
+    raw_categories = list(categories) if categories is not None else list(DEFAULT_RAW_CATEGORIES)
     patients: list[tuple[str, Path]] = []
     skipped_unlabeled_oof: list[str] = []
     for cat in raw_categories:
@@ -671,6 +734,24 @@ def run_batch_diagnosis(
             # 2. Load CT image
             ct_img = load_ct(p_dir, series_uid)
 
+            # Verify existing mask matches CT geometry; fallback to any matching mask or re-segment
+            if best_mask is not None:
+                try:
+                    if not same_geometry(ct_img, sitk.ReadImage(str(best_mask))):
+                        matched_mask = None
+                        for cand_mask in v_masks + c_masks:
+                            if cand_mask == best_mask:
+                                continue
+                            try:
+                                if same_geometry(ct_img, sitk.ReadImage(str(cand_mask))):
+                                    matched_mask = cand_mask
+                                    break
+                            except Exception:
+                                continue
+                        best_mask = matched_mask
+                except Exception:
+                    best_mask = None
+
             # 3. Localize if mask not already present
             if not best_mask:
                 if not backend.is_file():
@@ -727,13 +808,14 @@ def run_batch_diagnosis(
             top2_lvls = [v['level'] for v in diag_res['ranked_vertebrae'][:2]]
             summary = diag_res['patient_summary']
 
-            # Match Ground Truth strictly from CSV (no hardcoded patient labels)
-            gt_entry = gt_map.get(clean_slug)
-            if not gt_entry and not oof:
-                for k, v in gt_map.items():
-                    if k in clean_slug or clean_slug in k:
-                        gt_entry = v
-                        break
+            # Phase 2: Match Ground Truth strictly from CSV AFTER blind inference (Zero Label Leakage)
+            dcm_pid, _ = _read_series_patient_identity(p_dir, series_uid)
+            gt_entry = match_ground_truth_entry(
+                clean_slug,
+                gt_map,
+                dicom_patient_id=dcm_pid,
+                allow_fuzzy=(not oof),
+            )
 
             loc_top1_match = False
             loc_top2_match = False
@@ -761,6 +843,8 @@ def run_batch_diagnosis(
             if guards:
                 print(f"  -> Chốt bảo vệ kích hoạt: {guards}")
 
+            mask_path_str = str(best_mask.relative_to(ROOT)) if best_mask.is_relative_to(ROOT) else str(best_mask)
+
             # Save full diagnosis result
             save_payload = {
                 'patient_id': p_name,
@@ -768,6 +852,7 @@ def run_batch_diagnosis(
                 'category': cat,
                 'series_uid': series_uid,
                 'slices': selected_series['slices'],
+                'mask_path': mask_path_str,
                 'has_data': True,
                 'has_3pillar_fusion': True,
                 'evaluation_mode': '5fold_oof' if oof else 'production',
@@ -832,6 +917,7 @@ def run_batch_diagnosis(
             'top1_class': r['diagnosis']['top1_class'],
             'top1_confidence': r['diagnosis']['top1_confidence'],
             'top2_levels': r['diagnosis']['top2_levels'],
+            'patient_summary': r['diagnosis'].get('patient_summary', {}),
         }
         for r in results
         if r.get('diagnosis') and not r['diagnosis'].get('ground_truth')

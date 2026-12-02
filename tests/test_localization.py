@@ -164,6 +164,21 @@ class LocalizationTests(unittest.TestCase):
         self.assertFalse(next(c for c in choices if c['uid'] == second)['axial'])
         self.assertEqual(select_sample_series(choices)['uid'], first)
 
+    def test_dicom_groups_skips_non_dicom_extensions_and_keeps_extensionless(self):
+        from spinal_ct.ct_io import dicom_groups
+        uid = generate_uid()
+        self.write_dicom(uid, [0, 2, 4])
+        # Rename one slice without extension (as exported by hospital PACS CDs)
+        dcm_files = sorted(self.root.glob(f'{uid}-*.dcm'))
+        dcm_files[0].rename(self.root / 'IM0001')
+        # Add bogus non-DICOM files with skipped extensions
+        (self.root / 'preview.jpg').write_bytes(b'not a dicom')
+        (self.root / 'viewer.dll').write_bytes(b'MZ')
+        (self.root / 'notes.txt').write_text('irrelevant', encoding='utf-8')
+        groups = dicom_groups(self.root)
+        self.assertIn(uid, groups)
+        self.assertEqual(len(groups[uid]), 3)
+
     @unittest.skipIf(sys.platform == "win32", "Fixture backend uses a Unix shebang; validate real backend CLI separately on Windows")
     def test_cli_pipeline_with_fixture_backend(self):
         # This verifies orchestration and serialization, NOT model accuracy.
