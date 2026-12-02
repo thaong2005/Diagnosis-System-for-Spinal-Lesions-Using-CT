@@ -529,6 +529,105 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
             self.assertIsNone(morph._INFERENCE_ENGINE)
             self.assertIsNone(morph._PROTOTYPE_BANK)
 
+    def test_ground_truth_id_disambiguation_no_fracture_and_report_export(self):
+        """Phase 2 matches duplicate names strictly by PatientID and exports patient/comparison reports."""
+        import SimpleITK as sitk
+        from unittest.mock import patch
+        from spinal_ct.localization import LEVELS
+        from scripts.run_batch_diagnosis import (
+            load_ground_truth_map,
+            match_ground_truth_entry,
+            run_batch_diagnosis,
+        )
+        from scripts.export_patient_and_comparison_reports import (
+            export_patient_report,
+            generate_comparison_markdown_report,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            raw_root = tmp / 'raw'
+            out_root = tmp / 'output'
+            (raw_root / 'A3' / 'pat gamma').mkdir(parents=True)
+            (raw_root / 'A3' / 'pat gamma 1972').mkdir(parents=True)
+            (raw_root / 'No fracture' / 'pat control').mkdir(parents=True)
+
+            csv_path = raw_root / 'data ngay 27.09.2026.csv'
+            csv_path.write_text(
+                'STT,Tên,Năm sinh,Đốt gãy,ID,phân loại,kèm theo\n'
+                '5,pat gamma,1972,L1,SYN_ID_1972,A3,\n',
+                encoding='utf-8',
+            )
+            gt_map = load_ground_truth_map(csv_path)
+
+            # Same name but different PatientID -> must NOT match STT 5
+            self.assertIsNone(
+                match_ground_truth_entry('patgamma', gt_map, dicom_patient_id='SYN_ID_OTHER', allow_fuzzy=True)
+            )
+            # Folder with birth year suffix and matching PatientID -> MUST match STT 5
+            matched = match_ground_truth_entry(
+                'patgamma1972', gt_map, dicom_patient_id='SYN_ID_1972', allow_fuzzy=True
+            )
+            self.assertIsNotNone(matched)
+            self.assertEqual(matched['stt'], '5')
+            self.assertEqual(matched['true_class'], 'A3')
+
+            # Minimal synthetic 3D CT/mask to exercise No fracture + disambiguation end-to-end
+            vol = np.full((90, 80, 60), -200.0, dtype=np.float32)
+            lbl = np.zeros((90, 80, 60), dtype=np.uint8)
+            for z0, lvl_name in [(62, 'T12'), (38, 'L1'), (14, 'L2')]:
+                lid = LEVELS.index(lvl_name) + 1
+                vol[z0:z0 + 16, 15:35, 20:40] = 400.0
+                lbl[z0:z0 + 16, 15:35, 20:40] = lid
+                vol[z0 + 4:z0 + 12, 46:60, 27:33] = 350.0
+                lbl[z0 + 4:z0 + 12, 46:60, 27:33] = lid
+            ct_img = sitk.GetImageFromArray(vol)
+            lbl_img = sitk.GetImageFromArray(lbl)
+
+            for slug in ('pat_gamma', 'pat_gamma_1972', 'pat_control'):
+                m_dir = out_root / slug / 'dinh_vi_cot_song' / 'run_fast_test'
+                m_dir.mkdir(parents=True)
+                sitk.WriteImage(lbl_img, str(m_dir / 'vertebrae.nii.gz'))
+
+            def fake_identity(p_dir, _uid):
+                if p_dir.name == 'pat gamma':
+                    return 'SYN_ID_OTHER', '1982'
+                if p_dir.name == 'pat gamma 1972':
+                    return 'SYN_ID_1972', '1972'
+                return 'SYN_ID_CTRL', '1990'
+
+            fake_ser = {'uid': '1.2.3.4', 'slices': 60, 'kernel': 'BONEPLUS', 'axial': True}
+            with patch('scripts.run_batch_diagnosis.select_best_series', return_value=fake_ser), \
+                 patch('scripts.run_batch_diagnosis.load_ct', return_value=ct_img), \
+                 patch('scripts.run_batch_diagnosis._read_series_patient_identity', side_effect=fake_identity):
+                summary = run_batch_diagnosis(
+                    force=True,
+                    oof=False,
+                    raw_root=raw_root,
+                    output_root=out_root,
+                )
+
+            self.assertEqual(summary['total_cases'], 3)
+            self.assertEqual(summary['evaluated_cases'], 1)
+            self.assertEqual(summary['unlabeled_cases_count'], 2)
+            unlabeled_cats = {u['slug']: u['category'] for u in summary['unlabeled_cases']}
+            self.assertEqual(unlabeled_cats, {'pat_gamma': 'A3', 'pat_control': 'No fracture'})
+
+            for r in summary['results']:
+                diag = r['diagnosis']
+                md_p, html_p = export_patient_report(diag, out_root / diag['slug'])
+                self.assertTrue(md_p.is_file())
+                self.assertTrue(html_p.is_file())
+                self.assertIn(diag['top1_level'], md_p.read_text(encoding='utf-8'))
+
+            comp_md = tmp / 'reports' / 'comparison.md'
+            generate_comparison_markdown_report(summary, csv_path, comp_md, output_root=out_root)
+            self.assertTrue(comp_md.is_file())
+            comp_txt = comp_md.read_text(encoding='utf-8')
+            self.assertIn('pat_control', comp_txt)
+            self.assertIn('pat_gamma_1972', comp_txt)
+            self.assertIn('No fracture', comp_txt)
+
 
 if __name__ == '__main__':
     unittest.main()

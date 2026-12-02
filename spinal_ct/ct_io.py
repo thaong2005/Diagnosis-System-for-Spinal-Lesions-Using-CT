@@ -73,11 +73,19 @@ def load_prepared_ct(path: Path) -> sitk.Image:
     return image
 
 
+_NON_DICOM_EXTENSIONS = {
+    '.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tif', '.tiff', '.ico', '.svg',
+    '.exe', '.dll', '.ocx', '.sys', '.bat', '.cmd', '.sh', '.py',
+    '.zip', '.rar', '.7z', '.tar', '.gz', '.nii', '.npy', '.npz',
+    '.json', '.csv', '.txt', '.md', '.html', '.htm', '.xml', '.ini', '.cfg', '.log', '.pdf',
+}
+
+
 def dicom_groups(path: Path) -> dict:
     """Collect classic CT series without using clinical labels or directory names."""
     groups = {}
     for candidate in path.rglob('*'):
-        if not candidate.is_file():
+        if not candidate.is_file() or candidate.suffix.lower() in _NON_DICOM_EXTENSIONS:
             continue
         try:
             ds = pydicom.dcmread(candidate, stop_before_pixels=True)
