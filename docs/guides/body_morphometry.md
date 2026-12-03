@@ -45,7 +45,7 @@ Mở lại vùng phải khớp fingerprint CT và chữ ký vùng. Số điểm,
 Tính lại từ vùng đã xác nhận, không chạy lại TotalSegmentator:
 
 ```powershell
-.\.venv\Scripts\python.exe -m tools.analyze_vertebral_body --input data/processed/case_demo/ct_hu.npy --region data/output/duong_kim_hoa/do_than_dot/L1_example --output data/output/duong_kim_hoa/do_than_dot/L1_recomputed --samples 100000 --seed 42
+.\.venv\Scripts\python.exe -m tools.analyze_vertebral_body --input data/processed/case_demo/ct_hu.npy --region data/output/benh_nhan_mau/do_than_dot/L1_example --output data/output/benh_nhan_mau/do_than_dot/L1_recomputed --samples 100000 --seed 42
 ```
 
 ## Kiểm chứng LoG
@@ -55,7 +55,7 @@ LoG dùng `LaplacianRecursiveGaussian` của SimpleITK với chuẩn hóa theo t
 Để đánh giá, chuẩn bị các vùng thân đốt được duyệt trên cùng CT, chọn trước ngưỡng khoảng cách tâm và khóa tham số bằng dữ liệu validation độc lập. Ví dụ dưới đây dùng ngưỡng thử nghiệm 5 mm, chưa phải tiêu chuẩn của dự án:
 
 ```powershell
-.\.venv\Scripts\python.exe -m tools.evaluate_body_blobs --input data/processed/case_demo/ct_hu.npy --regions data/output/duong_kim_hoa/do_than_dot/L1_example --output data/output/duong_kim_hoa/do_than_dot/blob_evaluation.json --tolerance-mm 5 --min-sigma-mm 2 --max-sigma-mm 12 --threshold 0.03
+.\.venv\Scripts\python.exe -m tools.evaluate_body_blobs --input data/processed/case_demo/ct_hu.npy --regions data/output/benh_nhan_mau/do_than_dot/L1_example --output data/output/benh_nhan_mau/do_than_dot/blob_evaluation.json --tolerance-mm 5 --min-sigma-mm 2 --max-sigma-mm 12 --threshold 0.03
 ```
 
 Báo cáo ghi tỷ lệ ROI có ứng viên trong ngưỡng so với tâm mask được duyệt, sai số tâm gần nhất, số ROI không có ứng viên và số ứng viên dư. Các vùng trong một bệnh nhân có tương quan; các chỉ số này chưa phải sensitivity lâm sàng. Không tự động biến ứng viên LoG thành mask thân đốt.

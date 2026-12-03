@@ -85,7 +85,7 @@ Sau khi dữ liệu CT hợp lệ được nạp, hệ thống sẽ kiểm tra H
 * **Bất đồng:** Bản đồ nhiệt biểu diễn các vùng biên có sự sai khác giữa các lần thêm nhiễu.
 
 ### 4.4. Quản lý & Xuất kết quả định vị
-* **`Tải lại lần chạy đã chọn`:** Khi mở một ca CT đã từng chạy trước đây, hệ thống tự động tìm thấy các lần chạy cũ trong `data/output/<slug>/dinh_vi_cot_song/` (cùng `data/demo_runs/`). Chọn trong danh sách và bấm tải lại mà không cần chạy lại.
+* **`Tải lại lần chạy đã chọn`:** Khi mở một ca CT đã từng chạy trước đây, hệ thống tự động tìm thấy các lần chạy cũ trong `data/output/<slug>/dinh_vi_cot_song/`. Chọn trong danh sách và bấm tải lại mà không cần chạy lại.
 * **`Duyệt kết quả khác từ máy…`:** Mở tệp `prediction.json` từ bất kỳ thư mục nào trên máy.
 * **`Xuất báo cáo HTML`:** Xuất báo cáo định dạng web hoàn chỉnh gồm thông tin chụp, hình ảnh chụp 3 mặt phẳng và bảng thể tích chi tiết.
 * **`Mở thư mục kết quả (Explorer)`:** Mở thẳng thư mục chứa kết quả định vị của lần chạy đang chọn.
@@ -208,9 +208,9 @@ Ví dụ cấu trúc thư mục:
 Diagnosis-System-for-Spinal-Lesions-Using-CT/
 ├── data/
 │   ├── raw/                               # Dữ liệu ảnh CT gốc từ bệnh viện
-│   │   └── A3/duong kim hoa/csc/...
+│   │   └── <category>/<case_demo>/...
 │   └── output/                            # Dữ liệu kết quả phân tích theo bệnh nhân
-│       └── duong_kim_hoa/                 # Thư mục riêng theo slug bệnh nhân
+│       └── <patient_slug>/                # Thư mục riêng theo slug bệnh nhân
 │           ├── dinh_vi_cot_song/          # Kết quả định vị cột sống
 │           │   └── run_1.5mm_20261102_103139_290607/
 │           │       ├── prediction.json

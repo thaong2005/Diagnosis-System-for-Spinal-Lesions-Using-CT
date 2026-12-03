@@ -54,9 +54,10 @@ def _format_num(val: Any, digits: int = 2, suffix: str = "") -> str:
 
 def _find_patient_mpr_image(patient_dir: Path) -> Path | None:
     """Locate an existing annotated MPR preview image inside the patient output folder."""
-    comp = patient_dir / 'comparison_mpr.png'
-    if comp.is_file():
-        return comp
+    for candidate_name in ('comparison_mpr.png', 'mpr_preview.png'):
+        cand = patient_dir / candidate_name
+        if cand.is_file():
+            return cand
     dvcs = patient_dir / 'dinh_vi_cot_song'
     if dvcs.is_dir():
         mprs = sorted(dvcs.glob('**/levels_mpr.png'), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -136,6 +137,9 @@ def export_patient_report(
     is_indet = bool(summary.get('is_indeterminate', False))
     modifiers = summary.get('modifiers') or []
     rationale = str(summary.get('clinical_rationale_vi', ''))
+    doc_confirmed = diag_payload.get('doctor_confirmed_class')
+    doc_note = str(diag_payload.get('doctor_note') or '').strip()
+    confirmed_at = str(diag_payload.get('confirmed_at') or '').strip()
 
     ranked = diag_payload.get('ranked_vertebrae') or []
     rows = [_extract_vertebra_row(v) for v in ranked]
@@ -164,6 +168,13 @@ def export_patient_report(
         f"| **Cảnh báo mất vững phẫu thuật** | {surg_label} |",
         f"| **Trạng thái không chắc chắn (`Indeterminate`)** | {'Có' if is_indet else 'Không'} |",
         f"| **Modifiers (M1/M2)** | {', '.join(modifiers) if modifiers else 'Không có'} |",
+        *(
+            [f"| **Bác sĩ xác nhận (Override)** | **{doc_confirmed}**"
+             + (f" ({confirmed_at})" if confirmed_at else "")
+             + (f" — {doc_note}" if doc_note else "")
+             + " |"]
+            if doc_confirmed else []
+        ),
         "",
         f"**Biện giải lâm sàng chính:** {rationale}",
         "",
@@ -228,6 +239,15 @@ def export_patient_report(
         for r in rows
     )
     img_block = f'<h2>5. Hình ảnh Mặt cắt Sagittal Định vị</h2><img src="{html.escape(mpr_rel)}" alt="MPR Spine Overlay" style="max-width:100%;border-radius:6px">' if mpr_rel else ""
+    doc_block = ""
+    if doc_confirmed:
+        time_html = f" <small>({html.escape(confirmed_at)})</small>" if confirmed_at else ""
+        note_html = f" — Ghi chú: {html.escape(doc_note)}" if doc_note else ""
+        doc_block = (
+            "<br><strong>Bác sĩ xác nhận:</strong> "
+            f"<span style='background:#0f4c5c;color:#fff;padding:2px 8px;border-radius:4px;font-weight:bold'>{html.escape(str(doc_confirmed))}</span>"
+            f"{time_html}{note_html}"
+        )
 
     html_doc = f"""<!doctype html>
 <html lang="vi">
@@ -252,7 +272,7 @@ def export_patient_report(
     <div class="alert-surg">
       <strong>Kết luận chính:</strong> Tổn thương tại <strong>{html.escape(top1_lvl)}</strong> · Phân loại AO Spine <strong>{html.escape(cls_full)}</strong> (Độ tin cậy: <strong>{html.escape(conf_str)}</strong>, Severity: <code>{html.escape(sev_str)}</code>, Top-2: <code>{html.escape(top2)}</code>)<br>
       <strong>Đánh giá mất vững phẫu thuật:</strong> {html.escape(surg_label)}<br>
-      <strong>Biện giải lâm sàng:</strong> {html.escape(rationale)}
+      <strong>Biện giải lâm sàng:</strong> {html.escape(rationale)}{doc_block}
     </div>
   </div>
   <div class="card">
