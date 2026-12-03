@@ -1,3 +1,5 @@
+> Bản lưu lịch sử bối cảnh thiết kế trước triển khai. Trạng thái và đường dẫn hiện hành xem tại [README.md](../../README.md) và [docs/architecture.md](../architecture.md).
+
 # Bối cảnh & Đặc tả Kỹ thuật: Mô hình Phát hiện và Phân loại Tổn thương Cột sống (AO Spine: A1, A3, A4, B2, B3, C)
 
 > **Mục đích tài liệu:** Tài liệu này được biên soạn chuyên biệt làm **Context đầu vào cho Model / AI Agent chuyên gia tư vấn kiến trúc bên ngoài** (External Advisory Model/Agent). Tài liệu cung cấp toàn bộ bức tranh lâm sàng, cây quyết định phân loại chuẩn AO Spine, hiện trạng mã nguồn, đặc điểm dữ liệu, kiến trúc mô hình AI đa tầng tích hợp luật lâm sàng, các phương án phát triển khả thi, các ràng buộc phần cứng và bộ câu hỏi kỹ thuật trọng tâm cần giải quyết.
@@ -5,7 +7,7 @@
 > **Dự án:** Development of a Deep Learning-Based Computer-Aided Diagnosis System for Spinal Lesions Using CT  
 > **Repository:** `Diagnosis-System-for-Spinal-Lesions-Using-CT`  
 > **Nền tảng thực thi:** Windows 11, Python 3.13, CPU-first inference, PyQt6 GUI  
-> **Tài liệu liên quan trong repo:** [README.md](file:///c:/Users/hung1/Prethesis_26-27/Diagnosis-System-for-Spinal-Lesions-Using-CT/README.md) · [docs/architecture.md](file:///c:/Users/hung1/Prethesis_26-27/Diagnosis-System-for-Spinal-Lesions-Using-CT/docs/architecture.md) · [docs/guides/body_morphometry.md](file:///c:/Users/hung1/Prethesis_26-27/Diagnosis-System-for-Spinal-Lesions-Using-CT/docs/guides/body_morphometry.md) · [Outer_Agent/phan_hoi_tu_van_mo_hinh_ngoai.md](file:///c:/Users/hung1/Prethesis_26-27/Diagnosis-System-for-Spinal-Lesions-Using-CT/Outer_Agent/phan_hoi_tu_van_mo_hinh_ngoai.md)
+> **Tài liệu liên quan trong repo:** [README.md](../../README.md) · [docs/architecture.md](../architecture.md) · [docs/guides/body_morphometry.md](../guides/body_morphometry.md)
 
 ---
 
@@ -318,8 +320,8 @@ flowchart LR
 
 1. **Giai đoạn 1 (Hiện tại — Tiền luận văn 2026–2027):**
    - Triển khai hoàn thiện **Phương án 1 (Hệ Chuyên gia Luật & Hình thái học)** làm Baseline chính thức.
-   - Tận dụng pipeline đo đạc có sẵn trong [spinal_ct/morphometry.py](file:///c:/Users/hung1/Prethesis_26-27/Diagnosis-System-for-Spinal-Lesions-Using-CT/spinal_ct/morphometry.py) để tính các chỉ số phân loại trực tiếp.
-   - Tích hợp kết quả gợi ý phân loại lên giao diện [apps/body_review.py](file:///c:/Users/hung1/Prethesis_26-27/Diagnosis-System-for-Spinal-Lesions-Using-CT/apps/body_review.py) để người dùng kiểm tra mốc và duyệt kết quả.
+   - Tận dụng pipeline đo đạc có sẵn trong [spinal_ct/morphometry.py](../../spinal_ct/morphometry.py) để tính các chỉ số phân loại trực tiếp.
+   - Tích hợp kết quả gợi ý phân loại lên giao diện [apps/body_review.py](../../apps/body_review.py) để người dùng kiểm tra mốc và duyệt kết quả.
 2. **Giai đoạn 2 (Luận văn Chính thức):**
    - Mở rộng hệ thống lên **Phương án 3 (Kiến trúc AI Đa tầng Tích hợp Lớp Kết hợp Luật)**.
    - Huấn luyện mạng CNN nhẹ trích xuất đặc trưng thân đốt và cột sau, chuyển đổi sang ONNX Runtime tối ưu cho CPU.
