@@ -22,11 +22,63 @@ export function formatDecimal(val: number | undefined | null, digits = 2): strin
   });
 }
 
+export type SpineRegion =
+  | 'upper_cervical'
+  | 'subaxial_cervical'
+  | 'upper_mid_thoracic'
+  | 'thoracolumbar'
+  | 'sacral';
+
+export function getSpineRegion(level?: string): SpineRegion {
+  const lvl = (level || '').trim().toUpperCase();
+  if (lvl === 'C1' || lvl === 'C2') return 'upper_cervical';
+  if (/^C[3-7]$/.test(lvl)) return 'subaxial_cervical';
+  if (/^T[1-9]$/.test(lvl)) return 'upper_mid_thoracic';
+  if (lvl === 'S1') return 'sacral';
+  return 'thoracolumbar';
+}
+
 export function getTranslationThresholdMm(level?: string): number {
   const lvl = (level || '').trim().toUpperCase();
   if (lvl === 'L4' || lvl === 'L5') return 5.5;
   if (lvl === 'L3') return 4.5;
   return 3.8;
+}
+
+export function getPosteriorWallThresholdMm(level?: string): number {
+  const region = getSpineRegion(level);
+  if (region === 'upper_cervical' || region === 'subaxial_cervical') return 1.5;
+  if (region === 'upper_mid_thoracic') return 1.8;
+  return 2.0;
+}
+
+export function getDiscAngleThresholdDeg(level?: string): number {
+  const lvl = (level || '').trim().toUpperCase();
+  const region = getSpineRegion(lvl);
+  if (region === 'upper_cervical' || region === 'subaxial_cervical') return 20.0;
+  if (region === 'upper_mid_thoracic') return 15.0;
+  if (lvl === 'L2' || lvl === 'L3' || lvl === 'L4' || lvl === 'L5') return 23.0;
+  return 15.0;
+}
+
+export function formatAiMode(aiMode?: string | null, level?: string): string {
+  const region = getSpineRegion(level);
+  const mode =
+    aiMode ||
+    (region === 'upper_cervical' || region === 'sacral'
+      ? 'anatomical_reference'
+      : region === 'thoracolumbar'
+      ? 'full_3pillar'
+      : 'regional_2pillar');
+  if (mode === 'anatomical_reference') {
+    return 'Tham chiếu giải phẫu (C1–C2 / S1)';
+  }
+  if (mode === 'regional_2pillar') {
+    return region === 'subaxial_cervical'
+      ? '2 Trụ cột (Cổ dưới C3–C7)'
+      : '2 Trụ cột (Ngực trên T1–T9)';
+  }
+  return '3 Trụ cột đầy đủ (T10–L5)';
 }
 
 export function getMetricTone(
@@ -40,10 +92,12 @@ export function getMetricTone(
   const v = Number(value);
 
   switch (key) {
-    case 'delta_posterior_mm':
-      return v > 2.0
-        ? { tone: 'danger', hint: 'Ngưỡng > 2.0 mm' }
-        : { tone: 'ok', hint: 'Bình thường ≤ 2.0 mm' };
+    case 'delta_posterior_mm': {
+      const pwThresh = getPosteriorWallThresholdMm(level);
+      return v > pwThresh
+        ? { tone: 'danger', hint: `Ngưỡng > ${pwThresh.toFixed(1)} mm` }
+        : { tone: 'ok', hint: `Bình thường ≤ ${pwThresh.toFixed(1)} mm` };
+    }
     case 'isp_ratio':
       if (v >= 1.45) return { tone: 'danger', hint: 'Toác ≥ 1.45' };
       if (v > 1.15) return { tone: 'warn', hint: 'Nghi ngờ M1 (> 1.15)' };
@@ -63,10 +117,12 @@ export function getMetricTone(
       return v < 0.8
         ? { tone: 'danger', hint: 'Giảm < 0.80' }
         : { tone: 'ok', hint: 'Bình thường ≥ 0.80' };
-    case 'anterior_disc_angle_deg':
-      return v >= 15.0
-        ? { tone: 'warn', hint: 'Mở góc ≥ 15°' }
-        : { tone: 'neutral', hint: 'Bình thường < 15°' };
+    case 'anterior_disc_angle_deg': {
+      const angThresh = getDiscAngleThresholdDeg(level);
+      return v >= angThresh
+        ? { tone: 'warn', hint: `Mở góc ≥ ${angThresh.toFixed(0)}°` }
+        : { tone: 'neutral', hint: `Bình thường < ${angThresh.toFixed(0)}°` };
+    }
     case 'q_seg':
       if (v < 0.4) return { tone: 'danger', hint: 'Mask vỡ < 0.40' };
       if (v < 0.7) return { tone: 'warn', hint: 'Độ rõ vừa < 0.70' };
@@ -122,6 +178,8 @@ const GUARD_TRANSLATIONS: Array<[string, string]> = [
   ['Classic A1 Wedge Guard', 'Bảo vệ gãy lún chêm A1 điển hình'],
   ['Lower Lumbar Degenerative Slip Guard', 'Chống nhầm trượt thoái hóa L4–L5'],
   ['Multimodal Normal Consensus', 'Đồng thuận đa phương thức: đốt sống lành'],
+  ['Regional Normal Consensus', 'Đồng thuận 2 Trụ cột vùng cổ–ngực: đốt sống lành'],
+  ['Thoracic Spinous Obliquity Guard', 'Lọc nhiễu độ nghiêng mỏm gai vùng cổ–ngực'],
   ['Prototype Anomaly Gating', 'Giảm nhiễu theo Ngân hàng mẫu chuẩn'],
   ['Prototype B2 Support', 'Ngân hàng mẫu gợi ý tổn thương B2'],
   ['Prototype Burst Support', 'Ngân hàng mẫu củng cố vỡ tường sau'],

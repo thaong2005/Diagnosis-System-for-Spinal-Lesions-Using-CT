@@ -13,9 +13,124 @@ LEVELS = tuple([f'C{i}' for i in range(1, 8)] +
 
 AOSPINE_TARGET_LEVELS = ('T10', 'T11', 'T12', 'L1', 'L2', 'L3', 'L4', 'L5')
 
+UPPER_CERVICAL_LEVELS = ('C1', 'C2')
+SUBAXIAL_CERVICAL_LEVELS = ('C3', 'C4', 'C5', 'C6', 'C7')
+UPPER_MID_THORACIC_LEVELS = ('T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9')
+THORACOLUMBAR_CNN_LEVELS = AOSPINE_TARGET_LEVELS
+SACRAL_LEVELS = ('S1',)
+ANATOMICAL_REFERENCE_LEVELS = UPPER_CERVICAL_LEVELS + SACRAL_LEVELS
+AOSPINE_CLASSIFIABLE_LEVELS = (
+    SUBAXIAL_CERVICAL_LEVELS + UPPER_MID_THORACIC_LEVELS + THORACOLUMBAR_CNN_LEVELS
+)
+
 # Frozen TotalSegmentator 2.18.0 / task total / v2 IDs. These are NOT our IDs:
 # backend C1=50, ..., L1=31, ..., S1=26; project C1=1, ..., L1=20, S1=25.
 BACKEND_LABEL_IDS = dict(zip(LEVELS, range(50, 25, -1)))
+
+
+def get_spine_region(level: str) -> str:
+    """Return canonical anatomical spine region identifier for a vertebra level."""
+    lvl = str(level or '').strip().upper()
+    if lvl in UPPER_CERVICAL_LEVELS:
+        return 'upper_cervical'
+    if lvl in SUBAXIAL_CERVICAL_LEVELS:
+        return 'subaxial_cervical'
+    if lvl in UPPER_MID_THORACIC_LEVELS:
+        return 'upper_mid_thoracic'
+    if lvl in THORACOLUMBAR_CNN_LEVELS:
+        return 'thoracolumbar'
+    if lvl in SACRAL_LEVELS:
+        return 'sacral'
+    return 'unknown'
+
+
+def get_region_biomech_config(level: str) -> dict:
+    """Return region-calibrated biomechanical, FOV, and AI mode parameters for one level."""
+    lvl = str(level or '').strip().upper()
+    region = get_spine_region(lvl)
+
+    if region == 'thoracolumbar':
+        ai_mode = 'full_3pillar'
+        region_label_vi = 'Bản lề ngực–thắt lưng (T10–L5)'
+    elif region == 'subaxial_cervical':
+        ai_mode = 'regional_2pillar'
+        region_label_vi = 'Cột sống cổ dưới (C3–C7)'
+    elif region == 'upper_mid_thoracic':
+        ai_mode = 'regional_2pillar'
+        region_label_vi = 'Cột sống ngực trên–giữa (T1–T9)'
+    elif region == 'upper_cervical':
+        ai_mode = 'anatomical_reference'
+        region_label_vi = 'Cột sống cổ trên (C1–C2)'
+    elif region == 'sacral':
+        ai_mode = 'anatomical_reference'
+        region_label_vi = 'Xương cùng (S1)'
+    else:
+        ai_mode = 'anatomical_reference'
+        region_label_vi = 'Ngoài phân vùng chuẩn'
+
+    if region in ('upper_cervical', 'subaxial_cervical'):
+        trans_thresh_mm = 3.8
+    elif region == 'upper_mid_thoracic':
+        trans_thresh_mm = 3.8
+    elif lvl in ('T10', 'T11', 'T12', 'L1', 'L2'):
+        trans_thresh_mm = 3.8
+    elif lvl == 'L3':
+        trans_thresh_mm = 4.5
+    elif lvl in ('L4', 'L5'):
+        trans_thresh_mm = 5.5
+    else:
+        trans_thresh_mm = 3.8
+
+    if region in ('upper_cervical', 'subaxial_cervical'):
+        disc_angle_thresh_deg, disc_opening_thresh = 20.0, 1.9
+    elif region == 'upper_mid_thoracic':
+        disc_angle_thresh_deg, disc_opening_thresh = 15.0, 1.7
+    elif lvl in ('T10', 'T11', 'T12', 'L1'):
+        disc_angle_thresh_deg, disc_opening_thresh = 15.0, 1.6
+    else:
+        disc_angle_thresh_deg, disc_opening_thresh = 23.0, 2.0
+
+    if region in ('upper_cervical', 'subaxial_cervical'):
+        pw_thresh_mm, pw_floor_mm, pw_intact_max_mm, canal_depth_mm = 1.5, 2.2, 0.8, 12.0
+    elif region == 'upper_mid_thoracic':
+        pw_thresh_mm, pw_floor_mm, pw_intact_max_mm, canal_depth_mm = 1.8, 2.5, 0.9, 13.0
+    else:
+        pw_thresh_mm, pw_floor_mm, pw_intact_max_mm, canal_depth_mm = 2.0, 2.8, 1.0, 15.0
+
+    if region == 'upper_cervical':
+        fov_min_area_mm2, fov_min_height_mm, fov_combo_height_mm, fov_combo_area_mm2 = 60.0, 4.0, 6.0, 90.0
+    elif region == 'subaxial_cervical':
+        fov_min_area_mm2, fov_min_height_mm, fov_combo_height_mm, fov_combo_area_mm2 = 110.0, 6.0, 8.5, 150.0
+    elif region == 'upper_mid_thoracic':
+        fov_min_area_mm2, fov_min_height_mm, fov_combo_height_mm, fov_combo_area_mm2 = 180.0, 7.5, 12.0, 275.0
+    else:
+        fov_min_area_mm2, fov_min_height_mm, fov_combo_height_mm, fov_combo_area_mm2 = 200.0, 8.0, 12.0, 250.0
+
+    if region in ('upper_cervical', 'subaxial_cervical'):
+        arch_area_ref_mm2 = 35.0
+    elif region == 'upper_mid_thoracic':
+        arch_area_ref_mm2 = 55.0
+    else:
+        arch_area_ref_mm2 = 80.0
+
+    return {
+        'level': lvl,
+        'region': region,
+        'ai_mode': ai_mode,
+        'region_label_vi': region_label_vi,
+        'trans_thresh_mm': trans_thresh_mm,
+        'disc_angle_thresh_deg': disc_angle_thresh_deg,
+        'disc_opening_thresh': disc_opening_thresh,
+        'pw_thresh_mm': pw_thresh_mm,
+        'pw_floor_mm': pw_floor_mm,
+        'pw_intact_max_mm': pw_intact_max_mm,
+        'canal_depth_mm': canal_depth_mm,
+        'fov_min_area_mm2': fov_min_area_mm2,
+        'fov_min_height_mm': fov_min_height_mm,
+        'fov_combo_height_mm': fov_combo_height_mm,
+        'fov_combo_area_mm2': fov_combo_area_mm2,
+        'arch_area_ref_mm2': arch_area_ref_mm2,
+    }
 
 
 def validate_label_image(image: sitk.Image, labels: sitk.Image) -> None:

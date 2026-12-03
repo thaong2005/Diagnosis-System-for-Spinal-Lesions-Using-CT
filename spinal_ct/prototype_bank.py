@@ -1,7 +1,7 @@
 """AO Spine 2-Step Vertebra Prototype Bank (Ngân hàng mẫu đốt sống 2 bước).
 
 Architecture:
-- Step 1: Normal vertebra prototypes by spinal level (T10-L5) to detect anomalies / compute p_anomaly.
+- Step 1: Normal vertebra prototypes by spinal level (C3-L5) to detect anomalies / compute p_anomaly.
 - Step 2: Lesion prototypes for AO Spine classification (A1, A2, A3, A4, B2, B3, C) to identify fracture type.
 
 Zero Patient Leakage & Strict Fold Isolation:
@@ -15,7 +15,12 @@ from pathlib import Path
 import json
 import numpy as np
 
-SPINE_LEVELS = ['T10', 'T11', 'T12', 'L1', 'L2', 'L3', 'L4', 'L5']
+from spinal_ct.localization import (
+    AOSPINE_CLASSIFIABLE_LEVELS,
+    THORACOLUMBAR_CNN_LEVELS,
+)
+
+SPINE_LEVELS = list(AOSPINE_CLASSIFIABLE_LEVELS)
 ALL_AOSPINE_CLASSES = ['A1', 'A2', 'A3', 'A4', 'B2', 'B3', 'C']
 
 
@@ -475,11 +480,13 @@ class AOSpinePrototypeBank:
                         continue
 
                     z = (feats - self.feature_mean) / self.feature_std
-                    lvl_candidate = 'T12'
+                    lvl_candidate = None
                     for l_name in SPINE_LEVELS:
                         if f"_{l_name}_" in b_file.name or b_file.name.endswith(f"_{l_name}.npy"):
                             lvl_candidate = l_name
                             break
+                    if lvl_candidate is None:
+                        continue
                     ext_records_by_level[lvl_candidate].append(z)
                     all_ext_z.append(z)
                 except Exception:
@@ -488,30 +495,35 @@ class AOSpinePrototypeBank:
         if not all_ext_z:
             return 0
 
+        tl_ext_z: list[np.ndarray] = []
+
         # Update level-wise normal prototypes
         for lvl in SPINE_LEVELS:
             lvl_records = ext_records_by_level[lvl]
             if not lvl_records:
                 continue
 
+            if lvl in THORACOLUMBAR_CNN_LEVELS:
+                tl_ext_z.extend(lvl_records)
+
             ext_stack = np.stack(lvl_records, axis=0)
             mu_ext = np.mean(ext_stack, axis=0).astype(np.float32)
             v_ext = np.var(ext_stack, axis=0).astype(np.float32) if len(lvl_records) >= 2 else np.full(self.feature_dim, 0.25**2, dtype=np.float32)
 
             curr_proto = self.normal_prototypes_by_level.get(lvl)
-            if curr_proto is not None and curr_proto.get('mean') is not None and curr_proto.get('count', 0) > 0:
+            old_cnt = int(curr_proto.get('count', 0)) if curr_proto is not None else 0
+            if curr_proto is not None and curr_proto.get('mean') is not None and old_cnt > 0:
                 mu_local = curr_proto['mean']
                 v_local = (curr_proto['std'] ** 2).astype(np.float32)
-                old_cnt = curr_proto['count']
+                # Weighted pooled mean & variance against local hospital samples
+                mu_pooled = (w1 * mu_local + w2 * mu_ext).astype(np.float32)
+                v_pooled = (w1 * v_local + w2 * v_ext + w1 * w2 * ((mu_local - mu_ext) ** 2)).astype(np.float32)
+                sigma_pooled = np.maximum(np.sqrt(np.maximum(v_pooled, 1e-6)), 0.25).astype(np.float32)
             else:
-                mu_local = self.global_normal_prototype.get('mean', np.zeros(self.feature_dim, dtype=np.float32))
-                v_local = (self.global_normal_prototype.get('std', np.ones(self.feature_dim, dtype=np.float32)) ** 2).astype(np.float32)
+                # Never mix T10-L5 global fallback into levels without local samples (e.g. C3-T9)
+                mu_pooled = mu_ext
+                sigma_pooled = np.maximum(np.sqrt(np.maximum(v_ext, 1e-6)), 0.25).astype(np.float32)
                 old_cnt = 0
-
-            # Weighted pooled mean & variance
-            mu_pooled = (w1 * mu_local + w2 * mu_ext).astype(np.float32)
-            v_pooled = (w1 * v_local + w2 * v_ext + w1 * w2 * ((mu_local - mu_ext) ** 2)).astype(np.float32)
-            sigma_pooled = np.maximum(np.sqrt(np.maximum(v_pooled, 1e-6)), 0.25).astype(np.float32)
 
             self.normal_prototypes_by_level[lvl] = {
                 'mean': mu_pooled,
@@ -519,32 +531,33 @@ class AOSpinePrototypeBank:
                 'count': old_cnt + len(lvl_records),
             }
 
-        # Update global normal prototype
-        all_ext_stack = np.stack(all_ext_z, axis=0)
-        mu_ext_g = np.mean(all_ext_stack, axis=0).astype(np.float32)
-        v_ext_g = np.var(all_ext_stack, axis=0).astype(np.float32)
+        # Update global normal prototype using only thoracolumbar (T10-L5) external normals
+        if tl_ext_z:
+            tl_ext_stack = np.stack(tl_ext_z, axis=0)
+            mu_ext_g = np.mean(tl_ext_stack, axis=0).astype(np.float32)
+            v_ext_g = np.var(tl_ext_stack, axis=0).astype(np.float32)
 
-        mu_local_g = self.global_normal_prototype.get('mean', np.zeros(self.feature_dim, dtype=np.float32))
-        v_local_g = (self.global_normal_prototype.get('std', np.ones(self.feature_dim, dtype=np.float32)) ** 2).astype(np.float32)
-        old_cnt_g = self.global_normal_prototype.get('count', 0)
+            mu_local_g = self.global_normal_prototype.get('mean', np.zeros(self.feature_dim, dtype=np.float32))
+            v_local_g = (self.global_normal_prototype.get('std', np.ones(self.feature_dim, dtype=np.float32)) ** 2).astype(np.float32)
+            old_cnt_g = self.global_normal_prototype.get('count', 0)
 
-        mu_pooled_g = (w1 * mu_local_g + w2 * mu_ext_g).astype(np.float32)
-        v_pooled_g = (w1 * v_local_g + w2 * v_ext_g + w1 * w2 * ((mu_local_g - mu_ext_g) ** 2)).astype(np.float32)
-        sigma_pooled_g = np.maximum(np.sqrt(np.maximum(v_pooled_g, 1e-6)), 0.25).astype(np.float32)
+            mu_pooled_g = (w1 * mu_local_g + w2 * mu_ext_g).astype(np.float32)
+            v_pooled_g = (w1 * v_local_g + w2 * v_ext_g + w1 * w2 * ((mu_local_g - mu_ext_g) ** 2)).astype(np.float32)
+            sigma_pooled_g = np.maximum(np.sqrt(np.maximum(v_pooled_g, 1e-6)), 0.25).astype(np.float32)
 
-        self.global_normal_prototype = {
-            'mean': mu_pooled_g,
-            'std': sigma_pooled_g,
-            'count': old_cnt_g + len(all_ext_z),
-        }
+            self.global_normal_prototype = {
+                'mean': mu_pooled_g,
+                'std': sigma_pooled_g,
+                'count': old_cnt_g + len(tl_ext_z),
+            }
 
-        # Update backward compatibility Normal prototype
-        norm_centroid = mu_pooled_g.copy()
-        n_len = np.linalg.norm(norm_centroid)
-        if n_len > 1e-6:
-            norm_centroid /= n_len
-        self.prototypes['Normal'] = norm_centroid
-        self.class_counts['Normal'] = self.global_normal_prototype['count']
+            # Update backward compatibility Normal prototype
+            norm_centroid = mu_pooled_g.copy()
+            n_len = np.linalg.norm(norm_centroid)
+            if n_len > 1e-6:
+                norm_centroid /= n_len
+            self.prototypes['Normal'] = norm_centroid
+            self.class_counts['Normal'] = self.global_normal_prototype['count']
 
         self.external_ingested_count += len(all_ext_z)
         return len(all_ext_z)
@@ -740,6 +753,7 @@ class AOSpinePrototypeBank:
             'anomaly_distance': step1['anomaly_distance'],
             'is_anomaly': step1['is_anomaly'],
             'reference_level': step1['reference_level'],
+            'level_matched': bool(step1['level_matched']),
         }
 
     def evaluate_fold_val(

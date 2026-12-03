@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any
 import numpy as np
 
+from spinal_ct.localization import get_region_biomech_config
 from spinal_ct.aospine_rules import (
     compute_anatomical_rule_probabilities,
     rank_and_classify_spine,
@@ -118,11 +119,19 @@ def fuse_vertebra_concept_probabilities(
     tuple of (dict, dict)
         (fused_concept_probs, fusion_diagnostics)
     """
+    level_str = str(metrics.get('level', '')).upper()
+    cfg = get_region_biomech_config(level_str)
+    pw_thresh = cfg['pw_thresh_mm']
+    pw_floor_mm = cfg['pw_floor_mm']
+    pw_intact_max_mm = cfg['pw_intact_max_mm']
+
     p_rule = compute_anatomical_rule_probabilities(metrics)
     q_seg = float(metrics.get('q_seg', 1.0))
 
-    if dl_probs is None or not dl_model_trained:
-        # Fallback to pure physical rule while preserving safety boundary guards
+    # Guard OOD: only fuse 2.5D CNN (trained exclusively on T10-L5) for full_3pillar levels.
+    allow_dl = (cfg['ai_mode'] == 'full_3pillar')
+    if dl_probs is None or not dl_model_trained or not allow_dl:
+        # Fallback / regional_2pillar: use physical rules + optional prototype bank while preserving boundary guards
         alphas = {k: 0.0 for k in ('pw', 'ep2', 'post_tb', 'ant_tb', 'trans', 'fracture')}
         s_pw = p_rule['p_pw']
         s_ep2 = p_rule['p_ep2']
@@ -172,7 +181,7 @@ def fuse_vertebra_concept_probabilities(
         and up_def < 2.0 and lo_def < 2.0
     )
     is_morphologically_intact = (
-        is_body_intact and delta_pw < 1.0 and trans_mm < 2.0
+        is_body_intact and delta_pw < pw_intact_max_mm and trans_mm < min(2.0, cfg['trans_thresh_mm'] * 0.6)
     )
 
     is_classic_a1_wedge = is_classic_wedge_fracture(metrics, s_ep2=s_ep2)
@@ -198,7 +207,7 @@ def fuse_vertebra_concept_probabilities(
     p_a4 = float(proto_probs.get('A4', 0.0))
     b2_margin = p_b2 - max(p_a3, p_a4)
     if prototype_result is not None and p_anom >= 0.55 and not is_classic_a1_wedge:
-        if delta_pw >= 2.8 and isp_ratio < 1.30:
+        if delta_pw >= pw_floor_mm and isp_ratio < 1.30:
             is_proto_b2 = (b2_margin >= 0.15) and (dl_tb >= 0.55)
         else:
             is_proto_b2 = (b2_margin >= 0.12) or (
@@ -207,22 +216,14 @@ def fuse_vertebra_concept_probabilities(
     else:
         is_proto_b2 = False
 
-    # Regional Level-Aware Thresholds (computed before guards for multimodal normal consensus)
-    level_str = str(metrics.get('level', '')).upper()
-    is_lower_lumbar = any(lvl in level_str for lvl in ('L4', 'L5'))
-    if is_lower_lumbar:
-        trans_thresh = 5.5
-    elif 'L3' in level_str:
-        trans_thresh = 4.5
-    else:
-        trans_thresh = 3.8
-
-    is_lumbar = any(lvl in level_str for lvl in ('L2', 'L3', 'L4', 'L5'))
-    disc_angle_thresh = 23.0 if is_lumbar else 15.0
-    disc_ratio_thresh = 2.0 if is_lumbar else 1.8
+    # Regional Level-Aware Thresholds (computed before guards for multimodal / regional normal consensus)
+    is_lower_lumbar = level_str in ('L4', 'L5')
+    trans_thresh = cfg['trans_thresh_mm']
+    disc_angle_thresh = cfg['disc_angle_thresh_deg']
+    disc_ratio_thresh = cfg['disc_opening_thresh']
 
     # Guard 4 pre-thresholds (burst collapse vs lower lumbar slip vs dislocation)
-    is_burst_collapse = (rel_coll < 0.78 and delta_pw >= 2.5)
+    is_burst_collapse = (rel_coll < 0.78 and delta_pw >= max(1.9, pw_floor_mm - 0.3))
     dl_trans_val = dl_probs_used.get('p_trans', 0.5) if dl_probs_used else 0.5
     dl_trans_low = (dl_trans_val < 0.50) if dl_probs_used else False
     dl_trans_high = (dl_trans_val >= 0.65) if dl_probs_used else False
@@ -255,7 +256,7 @@ def fuse_vertebra_concept_probabilities(
         and not (proto_is_c or dl_trans_high)
     )
 
-    # Principle 1: Multi-modal Normal Consensus (uniform T10-L5, preserves true Type C / extreme instability)
+    # Principle 1: Multi-modal / Regional Normal Consensus (preserves true Type C / extreme instability)
     cond_morph_normal = (
         has_morph_evidence
         and rel_coll >= 0.85
@@ -278,9 +279,17 @@ def fuse_vertebra_concept_probabilities(
     is_multimodal_normal = (
         cond_morph_normal and cond_proto_normal and cond_cnn_normal and cond_no_extreme
     )
+    is_regional_normal = (
+        cfg['ai_mode'] == 'regional_2pillar'
+        and not dl_probs_used
+        and cond_morph_normal
+        and cond_proto_normal
+        and cond_no_extreme
+    )
+    is_normal_consensus = (is_multimodal_normal or is_regional_normal)
 
     # Guard 1: Intact Wall Guard (Rescues pure A1 from CNN false alarms)
-    if q_seg >= 0.70 and delta_pw < 1.0 and p_rule['p_pw'] < 0.15:
+    if q_seg >= 0.70 and delta_pw < pw_intact_max_mm and p_rule['p_pw'] < 0.15:
         max_pw = 0.05 if is_classic_a1_wedge else 0.35
         s_pw = min(s_pw, max_pw)
         if (dl_probs_used.get('p_pw', 0.0) >= 0.40 or s_pw >= max_pw) and dl_probs_used:
@@ -289,21 +298,44 @@ def fuse_vertebra_concept_probabilities(
             )
 
     # Guard 2: Bone Fragment Floor Guard (Burst fracture with clear retropulsion)
-    if delta_pw >= 2.8 and not is_multimodal_normal:
+    if delta_pw >= pw_floor_mm and not is_normal_consensus:
         s_pw = max(s_pw, 0.65)
         s_frac = max(s_frac, 0.70)
         triggered_guards.append(
-            f"Bone Fragment Floor Guard (delta_pw={delta_pw:.1f}mm: S_pw and S_frac floored to >= 0.65)"
+            f"Bone Fragment Floor Guard (delta_pw={delta_pw:.1f}mm >= {pw_floor_mm:.1f}mm: S_pw and S_frac floored to >= 0.65)"
         )
 
     # Guard 3: Distraction Floor Guard (Interspinous widening B2 vs Burst A3/A4 vs Classic A1 Wedge / Intact Neighbor)
     is_true_dl_distraction = (dl_tb >= 0.50)
     intact_for_distraction = (
-        has_morph_evidence and is_body_intact and delta_pw < 1.5 and p_rule['p_fracture'] < 0.20
+        has_morph_evidence and is_body_intact and delta_pw < pw_thresh and p_rule['p_fracture'] < 0.20
     )
 
-    if not is_multimodal_normal:
-        if intact_for_distraction:
+    if not is_normal_consensus:
+        # On C3-T9 without CNN or prototype confirmation, thoracic spinous slice obliquity
+        # requires structural trauma evidence or extreme widening (>= 2.10x) before flagging B2.
+        regional_unconfirmed_intact = (
+            cfg['ai_mode'] == 'regional_2pillar'
+            and prototype_result is None
+            and rel_coll >= 0.85
+            and hm_hp >= 0.78
+            and delta_pw < pw_thresh
+            and trans_mm < 2.5
+            and disc_deg < 10.0
+        )
+        if regional_unconfirmed_intact:
+            if isp_ratio >= 2.10:
+                s_post_tb = max(s_post_tb, 0.65)
+                s_frac = max(s_frac, 0.65)
+                triggered_guards.append(
+                    f"Distraction Floor Guard (regional extreme widening, isp_ratio={isp_ratio:.2f} >= 2.10: S_post_tb and S_frac floored to 0.65)"
+                )
+            elif isp_ratio >= 1.45:
+                s_post_tb = min(s_post_tb, 0.35)
+                triggered_guards.append(
+                    f"Thoracic Spinous Obliquity Guard (rel_coll={rel_coll:.2f}, delta_pw={delta_pw:.1f}mm, isp={isp_ratio:.2f}: S_post_tb <= 0.35)"
+                )
+        elif intact_for_distraction:
             if isp_ratio >= 1.65 or (isp_ratio >= 1.45 and (is_proto_b2 or is_true_dl_distraction)):
                 s_post_tb = max(s_post_tb, 0.65)
                 s_frac = max(s_frac, 0.65)
@@ -315,7 +347,7 @@ def fuse_vertebra_concept_probabilities(
                     triggered_guards.append(
                         f"Distraction Floor Guard (intact body + multimodal, isp_ratio={isp_ratio:.2f}: S_post_tb and S_frac floored to 0.65)"
                     )
-        elif delta_pw >= 2.8 and prototype_result is not None:
+        elif delta_pw >= pw_floor_mm and prototype_result is not None:
             # Principle 2: Separate clear burst fracture (A3/A4) from true B2 tension band disruption
             if isp_ratio >= 1.65 or is_proto_b2:
                 s_post_tb = max(s_post_tb, 0.65)
@@ -367,7 +399,7 @@ def fuse_vertebra_concept_probabilities(
         triggered_guards.append(
             f"Burst Kyphosis B3 Suppression (rel_coll={rel_coll:.2f}, delta_pw={delta_pw:.1f}mm: S_ant_tb capped <= 0.25)"
         )
-    elif (not is_multimodal_normal) and (
+    elif (not is_normal_consensus) and (
         (disc_deg >= disc_angle_thresh and disc_ratio >= disc_ratio_thresh) or p_rule['p_ant_tb'] >= 0.65
     ):
         s_ant_tb = max(s_ant_tb, 0.65)
@@ -397,11 +429,20 @@ def fuse_vertebra_concept_probabilities(
         triggered_guards.append(
             f"Multimodal Normal Consensus (rel_coll={rel_coll:.2f}, ha={ha_hp:.2f}, hm={hm_hp:.2f}, p_anom={p_anom:.2f}: S_pw/S_trans/S_post_tb/S_ant_tb/S_frac <= 0.35)"
         )
+    elif is_regional_normal:
+        s_pw = min(s_pw, 0.35)
+        s_trans = min(s_trans, 0.35)
+        s_post_tb = min(s_post_tb, 0.35)
+        s_ant_tb = min(s_ant_tb, 0.25)
+        s_frac = min(s_frac, 0.35)
+        triggered_guards.append(
+            f"Regional Normal Consensus ({cfg['region']}, rel_coll={rel_coll:.2f}, ha={ha_hp:.2f}, hm={hm_hp:.2f}, p_anom={p_anom:.2f}: S_pw/S_trans/S_post_tb/S_ant_tb/S_frac <= 0.35)"
+        )
 
     # Guard 7 & 8: 2-Step Prototype Bank Gating & Support
     if prototype_result:
         # 1. Anomaly Gating
-        if p_anom < 0.35 and delta_pw < 1.5 and trans_mm < 4.0:
+        if p_anom < 0.35 and delta_pw < min(1.5, pw_thresh) and trans_mm < max(3.5, trans_thresh):
             s_pw = min(s_pw, 0.20)
             s_post_tb = min(s_post_tb, 0.20)
             s_frac = min(s_frac, 0.25)
@@ -419,7 +460,7 @@ def fuse_vertebra_concept_probabilities(
 
         # 3. Burst / Retropulsion Support
         p_burst = float(proto_probs.get('A3', 0.0)) + float(proto_probs.get('A4', 0.0))
-        if (proto_cls in ('A3', 'A4') or p_burst >= 0.50) and p_anom >= 0.50 and delta_pw >= 2.0:
+        if (proto_cls in ('A3', 'A4') or p_burst >= 0.50) and p_anom >= 0.50 and delta_pw >= pw_thresh:
             s_pw = max(s_pw, 0.60)
             s_frac = max(s_frac, 0.65)
             triggered_guards.append(
@@ -441,11 +482,13 @@ def fuse_vertebra_concept_probabilities(
     diagnostics = {
         'alpha_weights': alphas,
         'raw_p_rule': p_rule,
-        'raw_p_dl': dl_probs or {},
+        'raw_p_dl': dl_probs_used,
         'fused_probs': fused_probs,
         'triggered_guards': triggered_guards,
         'q_seg': q_seg,
         'prototype_result': prototype_result or {},
+        'ai_mode': cfg['ai_mode'],
+        'spine_region': cfg['region'],
     }
 
     return fused_probs, diagnostics

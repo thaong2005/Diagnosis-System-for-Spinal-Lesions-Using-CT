@@ -147,6 +147,91 @@ class TestExternalNormals(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bank.ingest_verse_normals(empty_dir)
 
+    def test_ingest_external_normals_no_global_leakage_into_empty_local_levels(self):
+        """Verify C3-T9 (old_cnt=0) never mixes T10-L5 global prototype and predict() exposes level_matched."""
+        rng = np.random.default_rng(77)
+        samples = []
+        levels_local = ('T10', 'T11', 'T12', 'L1', 'L2', 'L3', 'L4', 'L5')
+        for idx, lvl in enumerate(levels_local):
+            for k in range(4):
+                feat = rng.normal(0.0, 0.1, 16).astype(np.float32)
+                samples.append({
+                    'sample_id': f'LOCAL_{lvl}_{k}',
+                    'patient_id': f'PID_LOCAL_{lvl}_{k}',
+                    'level': lvl,
+                    'aospine_class': 'Normal',
+                    'prototype_features': feat.tolist(),
+                })
+        samples.append({
+            'sample_id': 'LOCAL_L1_A3',
+            'patient_id': 'PID_LOCAL_L1_A3',
+            'level': 'L1',
+            'aospine_class': 'A3',
+            'prototype_features': np.full(16, 3.0, dtype=np.float32).tolist(),
+        })
+
+        bank = AOSpinePrototypeBank()
+        bank.build_from_fold(
+            samples=samples,
+            train_sample_ids=[s['sample_id'] for s in samples],
+            train_patient_ids=[s['patient_id'] for s in samples],
+            fold_id=0,
+        )
+        old_global_cnt = bank.global_normal_prototype['count']
+
+        ext_dir = self.tmp_path / "ext_c3_l5"
+        ext_dir.mkdir()
+        c5_feats = [
+            (np.full(16, 5.0, dtype=np.float32) + rng.normal(0.0, 0.05, 16).astype(np.float32))
+            for _ in range(3)
+        ]
+        t12_feats = [np.full(16, 0.5, dtype=np.float32) for _ in range(2)]
+        ext_samples = [
+            {
+                'sample_id': f'ext_c5_{i}',
+                'patient_id': f'totalseg_c5_{i}',
+                'level': 'C5',
+                'aospine_class': 'Normal',
+                'prototype_features': f.tolist(),
+            }
+            for i, f in enumerate(c5_feats)
+        ] + [
+            {
+                'sample_id': f'ext_t12_{i}',
+                'patient_id': f'totalseg_t12_{i}',
+                'level': 'T12',
+                'aospine_class': 'Normal',
+                'prototype_features': f.tolist(),
+            }
+            for i, f in enumerate(t12_feats)
+        ]
+        (ext_dir / "manifest.json").write_text(
+            json.dumps({'total_clean_normals': len(ext_samples), 'samples': ext_samples}),
+            encoding='utf-8',
+        )
+
+        ingested = bank.ingest_external_normals(ext_dir, external_weight=0.3)
+        self.assertEqual(ingested, len(ext_samples))
+
+        # C5 had 0 local samples -> must match standardized external mean directly (~9.3), NOT mixed 70% with global (~0.0)
+        expected_c5_raw = np.mean(np.stack(c5_feats, axis=0), axis=0)
+        expected_c5_z = np.mean((np.stack(c5_feats, axis=0) - bank.feature_mean) / bank.feature_std, axis=0)
+        np.testing.assert_allclose(bank.normal_prototypes_by_level['C5']['mean'], expected_c5_z, atol=1e-4)
+        self.assertEqual(bank.normal_prototypes_by_level['C5']['count'], 3)
+        self.assertTrue(np.all(bank.normal_prototypes_by_level['C5']['std'] >= 0.25))
+
+        # Global normal prototype must ONLY pool T10-L5 (+2 from T12, +0 from C5)
+        self.assertEqual(bank.global_normal_prototype['count'], old_global_cnt + 2)
+
+        # predict() returns level_matched=True for C5 and level_matched=False for missing C6
+        pred_c5 = bank.predict(expected_c5_raw, level='C5')
+        self.assertTrue(pred_c5['level_matched'])
+        self.assertEqual(pred_c5['reference_level'], 'C5')
+        self.assertLess(pred_c5['p_anomaly'], 0.30)
+        pred_c6 = bank.predict(expected_c5_raw, level='C6')
+        self.assertFalse(pred_c6['level_matched'])
+        self.assertEqual(pred_c6['reference_level'], 'global')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -29,7 +29,12 @@ from spinal_ct.body_region import (
     sample_parasagittal_slices,
     sample_plane,
 )
-from spinal_ct.localization import AOSPINE_TARGET_LEVELS, LEVELS
+from spinal_ct.localization import (
+    AOSPINE_CLASSIFIABLE_LEVELS,
+    AOSPINE_TARGET_LEVELS,
+    LEVELS,
+    get_region_biomech_config,
+)
 from spinal_ct.morphometry import (
     BodySession,
     SpineSession,
@@ -343,9 +348,7 @@ def _sync_diagnosis_result_file(job_dir: Path, state: _CachedSpineState) -> dict
         return {}
     payload = json.loads(diag_file.read_text(encoding='utf-8'))
 
-    ranked_all = list(state.spine.ranked_vertebrae or [])
-    ranked_target = [v for v in ranked_all if v.get('level') in AOSPINE_TARGET_LEVELS]
-    ranked = ranked_target if ranked_target else ranked_all
+    ranked = list(state.spine.ranked_vertebrae or [])
 
     # Preserve per-vertebra doctor overrides cleanly for UI visibility
     for entry in ranked:
@@ -433,13 +436,15 @@ def _serialize_session_payload(state: _CachedSpineState, sess: BodySession) -> d
         key=lambda item: LEVELS.index(item.level) if item.level in LEVELS else 999,
     ):
         aosp = s.aospine or {}
+        ai_mode = aosp.get('ai_mode') or get_region_biomech_config(s.level)['ai_mode']
         available_levels.append({
             'level': s.level,
             'predicted_class': str(aosp.get('predicted_class') or 'Normal'),
             'reviewed': bool(s.reviewed),
             'has_landmarks': len(s.landmarks) == 6,
             'severity_score': float(aosp.get('lesion_severity_score', 0.0)),
-            'is_target_aospine': s.level in AOSPINE_TARGET_LEVELS,
+            'is_target_aospine': s.level in AOSPINE_CLASSIFIABLE_LEVELS,
+            'ai_mode': ai_mode,
             'doctor_confirmed_class': getattr(s, 'doctor_confirmed_class', None),
         })
 

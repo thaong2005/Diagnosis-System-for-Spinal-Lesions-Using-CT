@@ -2,7 +2,14 @@
 from typing import Any
 import numpy as np
 
-from spinal_ct.localization import LEVELS, AOSPINE_TARGET_LEVELS
+from spinal_ct.localization import (
+    LEVELS,
+    AOSPINE_TARGET_LEVELS,
+    UPPER_CERVICAL_LEVELS,
+    SACRAL_LEVELS,
+    ANATOMICAL_REFERENCE_LEVELS,
+    get_region_biomech_config,
+)
 
 # Standard international AO Spine classes and severity weights
 AOSPINE_CLASSES = ('C', 'B3', 'B2', 'A4', 'A3', 'A2', 'A1', 'A0', 'Normal')
@@ -109,6 +116,10 @@ def compute_anatomical_rule_probabilities(metrics: dict[str, Any]) -> dict[str, 
         Calibrated probabilities for each anatomical concept in [0.01, 0.99].
     """
     # 0. Morphological intactness analysis
+    level_name_up = str(metrics.get('level', '')).upper()
+    cfg = get_region_biomech_config(level_name_up)
+    pw_thresh = cfg['pw_thresh_mm']
+
     h_info = metrics.get('heights') or {}
     ha_hp = float(metrics.get('ha_hp_ratio', h_info.get('anterior_posterior_ratio', 1.0)))
     hm_hp = float(metrics.get('hm_hp_ratio', h_info.get('middle_posterior_ratio', 1.0)))
@@ -120,27 +131,28 @@ def compute_anatomical_rule_probabilities(metrics: dict[str, Any]) -> dict[str, 
     lo_def_val = float(lower_deformity) if lower_deformity is not None else 0.0
 
     has_endplate_data = (upper_deformity is not None and lower_deformity is not None)
+    ep_noise_thresh = 2.0
+    if cfg['ai_mode'] == 'regional_2pillar' and relative_collapse_ratio >= 0.85:
+        if hm_hp >= 1.25 and ha_hp >= 0.75:
+            # Cervicothoracic beveling (short Hp relative to Hm without collapse) causes artificial endplate bulge
+            ep_noise_thresh = 6.5
+        elif relative_collapse_ratio >= 0.90 and min(ha_hp, hm_hp) >= 0.84:
+            ep_noise_thresh = 3.2
+
     if has_endplate_data:
         is_morphologically_intact = (
             ha_hp >= 0.80 and hm_hp >= 0.80 and relative_collapse_ratio >= 0.85
-            and up_def_val < 2.0 and lo_def_val < 2.0 and coronal_split_mm <= 2.0
+            and up_def_val < ep_noise_thresh and lo_def_val < ep_noise_thresh and coronal_split_mm <= 2.0
         )
     else:
         is_morphologically_intact = (
             ha_hp >= 0.85 and hm_hp >= 0.85 and relative_collapse_ratio >= 0.88
-            and float(metrics.get('delta_posterior_mm', 0.0)) < 2.0 and coronal_split_mm <= 2.0
+            and float(metrics.get('delta_posterior_mm', 0.0)) < pw_thresh and coronal_split_mm <= 2.0
         )
 
     # 1. Translation / dislocation (Type C)
     translation_mm = float(metrics.get('translation_mm', 0.0))
-    level_name_up = str(metrics.get('level', '')).upper()
-    if level_name_up in ('L4', 'L5'):
-        trans_thresh = 5.5
-    elif level_name_up == 'L3':
-        trans_thresh = 4.5
-    else:
-        # T10 - L2 (and any other thoracic/cervical)
-        trans_thresh = 3.8
+    trans_thresh = cfg['trans_thresh_mm']
     p_trans = fuzzy_sigmoid(translation_mm, threshold=trans_thresh, temperature=0.8)
     if is_morphologically_intact and translation_mm < trans_thresh + 1.0:
         p_trans = min(p_trans, 0.05)
@@ -149,11 +161,8 @@ def compute_anatomical_rule_probabilities(metrics: dict[str, Any]) -> dict[str, 
     # Physiological lumbar lordotic disc angle is naturally 10°-14°, increasing to 15°-20° at L4-L5.
     anterior_disc_angle_deg = float(metrics.get('anterior_disc_angle_deg', 0.0))
     disc_opening_ratio = float(metrics.get('disc_opening_ratio', 1.0))
-    if level_name_up in ('L2', 'L3', 'L4', 'L5'):
-        angle_thresh, opening_thresh = 23.0, 2.0
-    else:
-        # T10 - L1: thoracic and thoracolumbar junction (straight / mild kyphosis)
-        angle_thresh, opening_thresh = 15.0, 1.6
+    angle_thresh = cfg['disc_angle_thresh_deg']
+    opening_thresh = cfg['disc_opening_thresh']
 
     if anterior_disc_angle_deg < angle_thresh or disc_opening_ratio < opening_thresh:
         p_ant_tb = 0.01
@@ -163,7 +172,7 @@ def compute_anatomical_rule_probabilities(metrics: dict[str, Any]) -> dict[str, 
         p_ant_tb = float(np.clip(np.sqrt(p_angle * p_open), 0.01, 0.99))
 
     if is_morphologically_intact:
-        intact_angle_thresh = 25.0 if level_name_up in ('L2', 'L3', 'L4', 'L5') else 15.0
+        intact_angle_thresh = (angle_thresh + 2.0) if level_name_up in ('L2', 'L3', 'L4', 'L5') else angle_thresh
         if anterior_disc_angle_deg < intact_angle_thresh:
             p_ant_tb = min(p_ant_tb, 0.05)
 
@@ -176,7 +185,7 @@ def compute_anatomical_rule_probabilities(metrics: dict[str, Any]) -> dict[str, 
     if is_morphologically_intact:
         p_pw = 0.01
     else:
-        p_pw = fuzzy_sigmoid(delta_posterior_mm, threshold=2.0, temperature=0.5)
+        p_pw = fuzzy_sigmoid(delta_posterior_mm, threshold=pw_thresh, temperature=0.5)
 
     # Guard against false A3/A4 on non-collapsed vertebra
     if relative_collapse_ratio >= 0.88 and min(ha_hp, hm_hp) >= 0.82 and max(up_def_val, lo_def_val) < 2.0:
@@ -247,7 +256,7 @@ def compute_anatomical_rule_probabilities(metrics: dict[str, Any]) -> dict[str, 
         genant_ratio = min(ha_hp, hm_hp)
         p_genant = fuzzy_sigmoid(genant_ratio, threshold=0.82, temperature=0.05, invert=True)
         p_rel_frac = fuzzy_sigmoid(relative_collapse_ratio, threshold=0.84, temperature=0.05, invert=True)
-        p_ep_max = fuzzy_sigmoid(max(up_def_val, lo_def_val), threshold=2.0, temperature=0.4)
+        p_ep_max = fuzzy_sigmoid(max(up_def_val, lo_def_val), threshold=ep_noise_thresh, temperature=0.4)
         p_fracture = float(np.clip(max(p_genant, p_rel_frac, p_pw, p_split, p_ep_max), 0.01, 0.99))
 
         # Genant Grade 1-2 standard: height loss >= 20% (ha_hp <= 0.80 or hm_hp <= 0.80)
@@ -302,8 +311,11 @@ def evaluate_aospine_decision_tree(
         Evaluation result including predicted_class, confidence, secondary_subtype,
         class_probabilities, modifiers, is_indeterminate, and clinical_rationale_vi.
     """
+    lvl_raw = str(metrics.get('level', 'Đốt sống'))
+    cfg = get_region_biomech_config(lvl_raw)
+
     if metrics.get('is_fov_truncated') or metrics.get('predicted_class') == 'Ngoài vùng khảo sát (Chạm biên CT)':
-        level_name = str(metrics.get('level', 'Đốt sống'))
+        level_name = lvl_raw
         clean_raw_metrics = dict(
             delta_posterior_mm=0.0,
             isp_ratio=1.0,
@@ -328,9 +340,42 @@ def evaluate_aospine_decision_tree(
             rejection_reasons=['Đốt sống bị cắt cụt do chạm mép biên trường chụp (FOV Truncated)'],
             clinical_rationale_vi=f"{level_name} - Ngoài vùng khảo sát (Chạm biên CT): Đốt sống bị cắt cụt ở biên ảnh CT, không đủ cơ sở đánh giá biến dạng.",
             lesion_severity_score=0.0,
+            ai_mode=cfg['ai_mode'],
+            spine_region=cfg['region'],
         )
 
-    if metrics.get('level') == 'S1':
+    lvl_upper = lvl_raw.upper()
+    if lvl_upper in UPPER_CERVICAL_LEVELS:
+        clean_raw_metrics = dict(
+            delta_posterior_mm=0.0,
+            isp_ratio=1.0,
+            translation_mm=0.0,
+            relative_collapse_ratio=1.0,
+            anterior_disc_angle_deg=0.0,
+            ha_hp_ratio=1.0,
+            hm_hp_ratio=1.0,
+        )
+        anat_desc = 'C1 (Đốt đội/Atlas)' if lvl_upper == 'C1' else 'C2 (Đốt trục/Axis)'
+        return dict(
+            level=lvl_upper,
+            predicted_class=f'{lvl_upper} (Cổ trên · Tham chiếu)',
+            confidence=1.0,
+            secondary_subtype=None,
+            class_probabilities={c: (1.0 if c == 'Normal' else 0.0) for c in ('Normal', 'A1', 'A2', 'A3', 'A4', 'B2', 'B3', 'C')},
+            concept_probs={k: 0.0 for k in ('p_trans', 'p_ant_tb', 'p_post_tb', 'p_pw', 'p_ep2', 'p_fracture', 'p_split')},
+            raw_metrics=clean_raw_metrics,
+            modifier_m1=False,
+            modifier_m2=False,
+            modifiers=[],
+            is_indeterminate=False,
+            rejection_reasons=[],
+            clinical_rationale_vi=f"{lvl_upper} - {anat_desc}: Mốc tham chiếu giải phẫu cột sống cổ trên (C1–C2); không phân loại AO Spine Subaxial.",
+            lesion_severity_score=0.0,
+            ai_mode='anatomical_reference',
+            spine_region='upper_cervical',
+        )
+
+    if lvl_upper in SACRAL_LEVELS:
         level_name = 'S1'
         clean_raw_metrics = dict(
             delta_posterior_mm=0.0,
@@ -356,6 +401,8 @@ def evaluate_aospine_decision_tree(
             rejection_reasons=[],
             clinical_rationale_vi="S1 - Xương cùng (Sacrum): Dùng làm mốc giải phẫu tham chiếu cho tầng thắt lưng L5.",
             lesion_severity_score=0.0,
+            ai_mode='anatomical_reference',
+            spine_region='sacral',
         )
 
     probs = fused_concept_probs or compute_anatomical_rule_probabilities(metrics)
@@ -463,20 +510,14 @@ def evaluate_aospine_decision_tree(
     h_info = metrics.get('heights') or {}
     ha_hp = float(metrics.get('ha_hp_ratio', h_info.get('anterior_posterior_ratio', 1.0)))
 
-    lvl_up = level_name.upper()
-    if lvl_up in ('L4', 'L5'):
-        trans_thresh = 5.5
-    elif lvl_up == 'L3':
-        trans_thresh = 4.5
-    else:
-        trans_thresh = 3.8
+    trans_thresh = cfg['trans_thresh_mm']
 
     if predicted_class == 'C':
         rationale = (f"{level_name} - Gãy trật cột sống loại C: Trượt/di lệch thân đốt {trans_mm:.1f} mm "
                      f"(vượt ngưỡng an toàn {trans_thresh:.1f} mm), mất vững hoàn toàn 3 cột.")
     elif predicted_class == 'B3':
-        ang_th = 23.0 if lvl_up in ('L2', 'L3', 'L4', 'L5') else 15.0
-        rat_th = 2.0 if lvl_up in ('L2', 'L3', 'L4', 'L5') else 1.6
+        ang_th = cfg['disc_angle_thresh_deg']
+        rat_th = cfg['disc_opening_thresh']
         rationale = (f"{level_name} - Tổn thương dải căng trước loại B3 (Hyperextension): "
                      f"Toác góc đĩa đệm trước {disc_deg:.1f}° (ngưỡng {ang_th:.0f}°) và tỷ số mở rộng đĩa đệm {disc_ratio:.2f} lần (ngưỡng {rat_th:.1f}).")
     elif predicted_class == 'B2':
@@ -545,6 +586,8 @@ def evaluate_aospine_decision_tree(
         is_indeterminate=is_indeterminate,
         rejection_reasons=rejection_reasons,
         clinical_rationale_vi=rationale,
+        ai_mode=cfg['ai_mode'],
+        spine_region=cfg['region'],
     )
 
 
@@ -608,25 +651,26 @@ def rank_and_classify_spine(
                                 f"{neigh_eval['level']} - Đốt lành tiếp giáp khe tổn thương dải căng của {curr_eval['level']}."
                             )
 
-    # Check if sequence contains any valid T10-L5 levels
-    has_target_levels = any(
-        m.get('level') in AOSPINE_TARGET_LEVELS
-        for m in vertebrae_metrics
-    )
-
-    # Calculate lesion severity score
+    # Calculate lesion severity score across whole-spine classifiable levels (C3-L5);
+    # keep anatomical references (C1, C2, S1) and truncated vertebrae excluded from lesion ranking.
     for idx, ev in enumerate(evaluations):
         cls_name = ev['predicted_class']
-        lvl = ev.get('level', '')
-        is_outside = (lvl not in AOSPINE_TARGET_LEVELS and lvl != 'S1')
+        lvl = str(ev.get('level', '')).upper()
+        is_ref_level = (lvl in ANATOMICAL_REFERENCE_LEVELS or ev.get('ai_mode') == 'anatomical_reference')
         if (
-            cls_name in ('Normal', 'A0', 'Ngoài vùng khảo sát (Chạm biên CT)', 'S1 (Tham chiếu)')
+            cls_name in (
+                'Normal',
+                'A0',
+                'Ngoài vùng khảo sát (Chạm biên CT)',
+                'S1 (Tham chiếu)',
+                'C1 (Cổ trên · Tham chiếu)',
+                'C2 (Cổ trên · Tham chiếu)',
+                'Chưa đặt đủ 6 mốc',
+            )
             or ev.get('is_indeterminate')
-            or (has_target_levels and is_outside)
+            or is_ref_level
         ):
             ev['lesion_severity_score'] = 0.0
-            if has_target_levels and is_outside:
-                ev['is_out_of_aospine_scope'] = True
             continue
         base_w = SEVERITY_WEIGHTS.get(cls_name, 0.05)
         p_abnormal = 1.0 - ev['class_probabilities'].get('Normal', 0.0)
@@ -649,20 +693,25 @@ def rank_and_classify_spine(
     # Sort descending by severity score, placing excluded/reference levels at the end
     def _rank_sort_key(ev: dict[str, Any]):
         cls = ev.get('predicted_class', '')
+        lvl = str(ev.get('level', '')).upper()
         is_excluded = (
-            cls in ('Ngoài vùng khảo sát (Chạm biên CT)', 'S1 (Tham chiếu)', 'Chưa đặt đủ 6 mốc')
+            cls in (
+                'Ngoài vùng khảo sát (Chạm biên CT)',
+                'S1 (Tham chiếu)',
+                'C1 (Cổ trên · Tham chiếu)',
+                'C2 (Cổ trên · Tham chiếu)',
+                'Chưa đặt đủ 6 mốc',
+            )
+            or lvl in ANATOMICAL_REFERENCE_LEVELS
             or ev.get('is_fov_truncated', False)
             or ev.get('is_indeterminate', False)
-            or ev.get('is_out_of_aospine_scope', False)
+            or ev.get('ai_mode') == 'anatomical_reference'
         )
-        is_outside = (ev.get('level') not in AOSPINE_TARGET_LEVELS) if has_target_levels else False
-        lvl = ev.get('level', '')
         lvl_idx = LEVELS.index(lvl) if lvl in LEVELS else 999
         p_abn_tie = 1.0 - float(ev.get('class_probabilities', {}).get('Normal', 1.0))
         p_anom_tie = float(ev.get('concept_probs', {}).get('p_anomaly', 0.0))
         return (
             1 if is_excluded else 0,
-            1 if is_outside else 0,
             -ev.get('lesion_severity_score', 0.0),
             -round(p_abn_tie, 4),
             -round(p_anom_tie, 4),

@@ -807,6 +807,71 @@ class TestAOSpineMorphometry(unittest.TestCase):
         self.assertTrue(arch_mask[:, 72:88].any())
         self.assertTrue(arch_mask[:, 46:60].any())
 
+    def test_regional_ref_isp_and_anatomical_reference_exclusion(self):
+        """Verify regional ref_isp isolation (< 2 pairs falls back to global, baseline overrides) and C1/C2/S1 exclusion."""
+        # Construct C1, C2, C3, C4, C5 (tight cervical gap 18 mm) + T11, T12 (wide lumbar gap 34 mm) + S1
+        # C2 and S1 intentionally have exaggerated height so we prove C3 & L5 do NOT use C2/S1 in rel_collapse.
+        def _v(lvl: str, z: float, h: float, tip_z: float) -> dict:
+            y0, y1 = z - h / 2.0, z + h / 2.0
+            return {
+                'level': lvl,
+                'landmarks': [
+                    [10.0, y1], [10.0, y0],
+                    [20.0, y1], [20.0, y0],
+                    [30.0, y1], [30.0, y0],
+                ],
+                'spinous_tip': [50.0, tip_z],
+            }
+
+        verts = [
+            _v('C1', 260.0, 20.0, 260.0),
+            _v('C2', 240.0, 26.0, 240.0),  # tall odontoid height should be ignored by C3
+            _v('C3', 220.0, 12.0, 220.0),
+            _v('C4', 202.0, 12.0, 202.0),
+            _v('C5', 184.0, 12.0, 184.0),  # cervical pair gaps = 18 mm (2 pairs in subaxial_cervical)
+            _v('T5', 140.0, 18.0, 140.0),  # single upper thoracic vertebra (0 intra-region pairs -> fallback to global)
+            _v('T11', 90.0, 26.0, 90.0),
+            _v('T12', 56.0, 26.0, 56.0),
+            _v('S1', 20.0, 40.0, 20.0),
+        ]
+        res = compute_intervertebral_metrics(verts)
+        by_lvl = {r['level']: r for r in res}
+
+        self.assertEqual(by_lvl['C1']['predicted_class'], 'C1 (Cổ trên · Tham chiếu)')
+        self.assertEqual(by_lvl['C1']['ai_mode'], 'anatomical_reference')
+        self.assertEqual(by_lvl['C2']['predicted_class'], 'C2 (Cổ trên · Tham chiếu)')
+        self.assertEqual(by_lvl['S1']['predicted_class'], 'S1 (Tham chiếu)')
+        # C3 compares height against C4 (12 mm), NOT C2 odontoid (26 mm)
+        self.assertAlmostEqual(by_lvl['C3']['relative_collapse_ratio'], 1.0, places=2)
+        # Cervical levels compare against cervical ref_isp -> ~1.0 (not distorted by wide lumbar gap)
+        self.assertLess(by_lvl['C4']['isp_ratio'], 1.15)
+        self.assertEqual(by_lvl['T5']['ai_mode'], 'regional_2pillar')
+
+    def test_regional_fov_truncation_and_spinous_arch_scaling(self):
+        """Verify intact C4 (~11mm height, 150 mm2) is not truncated and spinous q_seg scales by region."""
+        intact_c4 = {
+            'level': 'C4',
+            'touches_ct_boundary': True,
+            'area_mm2': 150.0,
+            'heights': {'anterior_mm': 11.0, 'middle_mm': 10.5, 'posterior_mm': 11.5},
+        }
+        self.assertFalse(is_vertebra_fov_truncated(intact_c4))
+
+        trunc_c4 = {
+            'level': 'C4',
+            'touches_ct_boundary': True,
+            'area_mm2': 65.0,
+            'heights': {'anterior_mm': 4.8, 'middle_mm': 5.0, 'posterior_mm': 5.0},
+        }
+        self.assertTrue(is_vertebra_fov_truncated(trunc_c4))
+
+        arch = np.zeros((40, 40), dtype=bool)
+        arch[15:20, 25:33] = True  # 5 * 8 = 40 mm^2 (>= cervical 35 mm^2, < lumbar 80 mm^2)
+        tip_c4 = find_spinous_process_tip(arch, (1.0, 1.0), level='C4')
+        tip_l1 = find_spinous_process_tip(arch, (1.0, 1.0), level='L1')
+        self.assertEqual(tip_c4['q_seg'], 1.0)
+        self.assertAlmostEqual(tip_l1['q_seg'], 0.5, places=3)
+
 
 if __name__ == '__main__':
     unittest.main()

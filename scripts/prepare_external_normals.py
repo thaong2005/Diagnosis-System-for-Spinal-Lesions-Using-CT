@@ -9,7 +9,7 @@ Adheres to:
    - Excludes collapsed vertebrae relative to adjacent levels (relative_collapse_ratio < 0.88).
 3. Standard 2.5D Dual-ROI with Fixed Physical FOV 80mm and 16-D L2-normalized feature vectors.
 """
-from typing import Any
+from typing import Any, Sequence
 from pathlib import Path
 import argparse
 import json
@@ -20,6 +20,12 @@ import SimpleITK as sitk
 # Ensure repository root is in sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from spinal_ct.localization import (
+    AOSPINE_CLASSIFIABLE_LEVELS,
+    SUBAXIAL_CERVICAL_LEVELS,
+    UPPER_MID_THORACIC_LEVELS,
+    get_spine_region,
+)
 from spinal_ct.morphometry import auto_segment_body
 from spinal_ct.aospine_dataset import (
     extract_body_canal_roi_25d,
@@ -31,7 +37,7 @@ from spinal_ct.prototype_bank import (
     SPINE_LEVELS,
 )
 
-LEVEL_ORDER = ['T10', 'T11', 'T12', 'L1', 'L2', 'L3', 'L4', 'L5']
+LEVEL_ORDER = list(AOSPINE_CLASSIFIABLE_LEVELS)
 
 
 def compute_mid_sagittal_heights(b_mask: np.ndarray, sz_mm: float) -> tuple[float, float, float, float]:
@@ -79,6 +85,7 @@ def extract_external_normals(
     target_size: tuple[int, int] = (128, 128),
     save_npy: bool = True,
     case_limit: int | None = None,
+    levels: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Process TotalSegmentator external dataset and extract certified clean normal vertebrae.
 
@@ -118,7 +125,15 @@ def extract_external_normals(
 
     print(f"Discovered {len(case_dirs)} TotalSegmentator cases in {ext_root}")
 
-    clean_normals_by_level = {lvl: 0 for lvl in LEVEL_ORDER}
+    target_levels = (
+        [lvl for lvl in LEVEL_ORDER if lvl in {str(x).strip().upper() for x in levels}]
+        if levels
+        else list(LEVEL_ORDER)
+    )
+    if not target_levels:
+        target_levels = list(LEVEL_ORDER)
+
+    clean_normals_by_level = {lvl: 0 for lvl in target_levels}
     rejections = {
         'missing_ct': 0,
         'missing_mask': 0,
@@ -133,9 +148,9 @@ def extract_external_normals(
     cases_scanned = 0
 
     for c_dir in case_dirs:
-        # Check if all levels reached max_per_level
-        if all(clean_normals_by_level[lvl] >= max_per_level for lvl in LEVEL_ORDER):
-            print("Target quota reached for all levels T10-L5. Stopping scan.")
+        # Check if all target levels reached max_per_level
+        if all(clean_normals_by_level[lvl] >= max_per_level for lvl in target_levels):
+            print(f"Target quota reached for all levels ({target_levels[0]}-{target_levels[-1]}). Stopping scan.")
             break
 
         ct_path = c_dir / "ct.nii.gz"
@@ -146,7 +161,7 @@ def extract_external_normals(
 
         # Check which levels are needed and present
         needed_levels = [
-            lvl for lvl in LEVEL_ORDER
+            lvl for lvl in target_levels
             if clean_normals_by_level[lvl] < max_per_level
             and (seg_dir / f"vertebrae_{lvl}.nii.gz").is_file()
         ]
@@ -181,9 +196,20 @@ def extract_external_normals(
                 rejections['missing_mask'] += 1
                 continue
 
-            # Check 1: Volume too small or empty
+            # Check 1: Region-calibrated physical volume & voxel minimum
             mask_sum = int(np.sum(m_arr > 0))
-            if mask_sum < 500:
+            vox_vol_mm3 = float(sp_xyz[0] * sp_xyz[1] * sp_xyz[2])
+            mask_vol_mm3 = float(mask_sum * vox_vol_mm3)
+            if lvl in SUBAXIAL_CERVICAL_LEVELS:
+                min_vol_mm3 = 1200.0
+                min_slice_px = 15
+            elif lvl in UPPER_MID_THORACIC_LEVELS:
+                min_vol_mm3 = 2500.0
+                min_slice_px = 25
+            else:
+                min_vol_mm3 = 4000.0
+                min_slice_px = 25
+            if mask_sum < 100 or mask_vol_mm3 < min_vol_mm3:
                 rejections['mask_too_small'] += 1
                 continue
 
@@ -203,7 +229,7 @@ def extract_external_normals(
             mid_x = int(np.median(x_idx))
             slice_ct = ct_arr[:, :, mid_x].astype(np.float32)
             slice_mask = (m_arr[:, :, mid_x] > 0)
-            if not slice_mask.any() or slice_mask.sum() < 25:
+            if not slice_mask.any() or slice_mask.sum() < min_slice_px:
                 rejections['mask_too_small'] += 1
                 continue
 
@@ -241,22 +267,23 @@ def extract_external_normals(
                 rejections['extraction_error'] += 1
                 continue
 
-        # Relative collapse check across adjacent levels in this case
+        # Relative collapse check across adjacent levels in the same columnar region
         valid_candidates: dict[str, dict[str, Any]] = {}
         for lvl, c_info in case_candidates.items():
             lvl_idx = LEVEL_ORDER.index(lvl)
+            lvl_region = get_spine_region(lvl)
             adj_heights: list[float] = []
 
-            # Check superior level
+            # Check superior level within the same region (excludes C2 odontoid / cross-region jumps)
             if lvl_idx > 0:
                 sup_lvl = LEVEL_ORDER[lvl_idx - 1]
-                if sup_lvl in case_candidates:
+                if sup_lvl in case_candidates and get_spine_region(sup_lvl) == lvl_region:
                     adj_heights.append(case_candidates[sup_lvl]['h_total'])
 
-            # Check inferior level
+            # Check inferior level within the same region
             if lvl_idx < len(LEVEL_ORDER) - 1:
                 inf_lvl = LEVEL_ORDER[lvl_idx + 1]
-                if inf_lvl in case_candidates:
+                if inf_lvl in case_candidates and get_spine_region(inf_lvl) == lvl_region:
                     adj_heights.append(case_candidates[inf_lvl]['h_total'])
 
             if adj_heights:
@@ -360,12 +387,18 @@ def main():
     parser.add_argument('--output-dir', type=str, default='data/processed/external_normal_rois',
                         help='Output directory for manifest and ROIs.')
     parser.add_argument('--max-per-level', type=int, default=40,
-                        help='Maximum clean vertebrae per level T10-L5 (default: 40).')
+                        help='Maximum clean vertebrae per level C3-L5 (default: 40).')
+    parser.add_argument('--levels', nargs='*', default=None,
+                        help='Optional subset of levels (e.g. C3 C4 T5 or C3,C4).')
     parser.add_argument('--no-save-npy', action='store_true',
                         help='Skip saving .npy files (save features in manifest only).')
     parser.add_argument('--case-limit', type=int, default=None,
                         help='Optional case limit for quick dry-runs.')
     args = parser.parse_args()
+
+    parsed_levels = None
+    if args.levels:
+        parsed_levels = [p.strip().upper() for token in args.levels for p in token.split(',') if p.strip()]
 
     extract_external_normals(
         external_dir=args.external_dir,
@@ -373,6 +406,7 @@ def main():
         max_per_level=args.max_per_level,
         save_npy=not args.no_save_npy,
         case_limit=args.case_limit,
+        levels=parsed_levels,
     )
 
 

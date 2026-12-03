@@ -78,16 +78,31 @@ def _extract_vertebra_row(v: dict[str, Any]) -> dict[str, str]:
     sec = v.get('secondary_subtype')
     cls_disp = f"{cls_name} (kèm {sec})" if sec else cls_name
 
+    ai_mode = v.get('ai_mode') or fd.get('ai_mode')
     p_anom = proto.get('p_anomaly')
     proto_cls = proto.get('predicted_class')
-    proto_str = f"{float(p_anom):.2f} ({proto_cls})" if p_anom is not None else "Fallback"
+    if p_anom is not None:
+        proto_str = f"{float(p_anom):.2f} ({proto_cls})"
+    elif ai_mode == 'anatomical_reference':
+        proto_str = "Tham chiếu"
+    elif ai_mode == 'regional_2pillar':
+        proto_str = "Chưa khớp mẫu"
+    else:
+        proto_str = "Fallback"
 
-    dl_str = (
-        f"frac={float(dl.get('p_fracture', 0)):.2f}, "
-        f"pw={float(dl.get('p_pw', 0)):.2f}, "
-        f"tb={float(dl.get('p_post_tb', 0)):.2f}, "
-        f"tr={float(dl.get('p_trans', 0)):.2f}"
-    ) if dl else "Fallback"
+    if dl:
+        dl_str = (
+            f"frac={float(dl.get('p_fracture', 0)):.2f}, "
+            f"pw={float(dl.get('p_pw', 0)):.2f}, "
+            f"tb={float(dl.get('p_post_tb', 0)):.2f}, "
+            f"tr={float(dl.get('p_trans', 0)):.2f}"
+        )
+    elif ai_mode == 'regional_2pillar':
+        dl_str = "2 Trụ cột (Chỉ Rules+Proto; CNN chỉ T10–L5)"
+    elif ai_mode == 'anatomical_reference':
+        dl_str = "Tham chiếu giải phẫu"
+    else:
+        dl_str = "Fallback"
 
     return {
         'rank': f"#{v.get('rank', '-')}",
@@ -178,7 +193,7 @@ def export_patient_report(
         "",
         f"**Biện giải lâm sàng chính:** {rationale}",
         "",
-        "## 3. Phân tầng Chi tiết Từng Đốt sống Khảo sát (T10–L5 & Lân cận)",
+        "## 3. Phân tầng Chi tiết Từng Đốt sống Khảo sát (C1–S1)",
         "",
         "| Hạng | Đốt | Phân loại AI | Tin cậy | Severity | Δ_post (mm) | ISP | Trượt (mm) | Rel.Coll | Ha/Hp | Hm/Hp | Prototype (p_anom) | CNN (frac/pw/tb/tr) | Chốt bảo vệ |",
         "|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|---|---|---|",
@@ -276,7 +291,7 @@ def export_patient_report(
     </div>
   </div>
   <div class="card">
-    <h2>Bảng Phân tầng Đốt sống (T10–L5 & Lân cận)</h2>
+    <h2>Bảng Phân tầng Đốt sống (C1–S1)</h2>
     <table>
       <thead>
         <tr><th>Hạng</th><th>Đốt</th><th>Phân loại AI</th><th>Tin cậy</th><th>Severity</th><th>Δ_post (mm)</th><th>ISP</th><th>Trượt (mm)</th><th>Rel.Coll</th><th>Ha/Hp</th><th>Hm/Hp</th><th>Prototype</th><th>CNN</th><th>Chốt bảo vệ</th></tr>

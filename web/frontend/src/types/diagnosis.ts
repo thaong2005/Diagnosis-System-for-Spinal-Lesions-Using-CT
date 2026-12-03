@@ -131,6 +131,8 @@ export interface FusionDiagnostics {
   triggered_guards?: string[];
   q_seg?: number;
   prototype_result?: PrototypeResult;
+  ai_mode?: 'full_3pillar' | 'regional_2pillar' | 'anatomical_reference' | string;
+  spine_region?: string;
 }
 
 export interface VertebraResult {
@@ -142,6 +144,8 @@ export interface VertebraResult {
   lesion_severity_score: number;
   is_indeterminate?: boolean;
   is_out_of_aospine_scope?: boolean;
+  ai_mode?: 'full_3pillar' | 'regional_2pillar' | 'anatomical_reference' | string;
+  spine_region?: string;
   modifiers?: string[];
   clinical_rationale_vi?: string;
   raw_metrics?: RawMorphometryMetrics;
@@ -246,6 +250,7 @@ export interface BodyLevelSummary {
   has_landmarks: boolean;
   severity_score: number;
   is_target_aospine: boolean;
+  ai_mode?: 'full_3pillar' | 'regional_2pillar' | 'anatomical_reference' | string;
   doctor_confirmed_class?: string | null;
 }
 

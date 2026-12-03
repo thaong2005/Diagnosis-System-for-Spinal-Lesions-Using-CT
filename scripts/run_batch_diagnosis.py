@@ -3,7 +3,7 @@
 
 Processes raw patient CT scans across categories (A1, A3, A4, B2, B3, C):
 1. For each patient, selects optimal axial CT series (matching mask geometry if available).
-2. Performs 3D vertebral morphometry across target levels T10-L5.
+2. Performs 3D vertebral morphometry across whole spine CT (C1-S1).
 3. Executes Three-Pillar AI Fusion:
    - Pillar 1: Morphological rules & reflex arcs (aospine_rules.py).
    - Pillar 2: 2-Step Prototype Bank (w=0.3, prototype_bank.py).
@@ -37,7 +37,7 @@ import pydicom
 import SimpleITK as sitk
 
 from spinal_ct.ct_io import _NON_DICOM_EXTENSIONS, list_ct_series, load_ct, slugify
-from spinal_ct.localization import LEVELS, AOSPINE_TARGET_LEVELS
+from spinal_ct.localization import LEVELS, AOSPINE_TARGET_LEVELS, ANATOMICAL_REFERENCE_LEVELS, get_region_biomech_config
 from spinal_ct.body_region import (
     propose_plane,
     sample_plane,
@@ -73,21 +73,21 @@ def strip_accents(text: str) -> str:
 
 
 def normalize_level_name(level_str: str) -> str:
-    """Normalize level strings like 'D12' to 'T12', 'L01' to 'L1', 'Gãy L1' to 'L1'."""
+    """Normalize level strings like 'D12' to 'T12', 'L01' to 'L1', 'C05' to 'C5', 'Gãy L1' to 'L1'."""
     s = str(level_str).replace('\xa0', ' ').strip().upper()
     s = re.sub(r'\s+', ' ', s)
     s = re.sub(r'^G[ÃA]Y\s+', '', s)
     s = re.sub(r'^D(\d+)', r'T\1', s)
-    s = re.sub(r'([TL])0+(\d+)', r'\1\2', s)
+    s = re.sub(r'([CDTLS])0+(\d+)', r'\1\2', s)
     return s
 
 
 def parse_levels(level_str: str) -> list[str]:
-    """Parse complex vertebra level strings like 'T11-D12', 'T12-L1', 'L3L4', 'Gãy L1'."""
+    """Parse complex vertebra level strings like 'C4-C5', 'T11-D12', 'T12-L1', 'L3L4', 'Gãy L1'."""
     s = str(level_str).strip().upper()
     s = re.sub(r'D(\d+)', r'T\1', s)
-    found = re.findall(r'[TL]\d+', s)
-    res = [re.sub(r'([TL])0+(\d+)', r'\1\2', x) for x in found]
+    found = re.findall(r'[CTLS]\d+', s)
+    res = [re.sub(r'([CTLS])0+(\d+)', r'\1\2', x) for x in found]
     if not res:
         norm = normalize_level_name(level_str)
         if norm:
@@ -219,7 +219,7 @@ def run_morphometry_and_classification(
     mask_path: Path,
     ct_image: sitk.Image,
     patient_id: str = 'patient',
-    spine_levels: tuple[str, ...] = AOSPINE_TARGET_LEVELS,
+    spine_levels: tuple[str, ...] = LEVELS,
     *,
     inference_engine: Any = None,
     prototype_bank: Any = None,
@@ -301,13 +301,18 @@ def run_morphometry_and_classification(
             arch_m = det.get('posterior_arch_mask')
             lm_v = auto_detect_landmarks(b_m, splane)
             h_v = measure_heights(lm_v, splane)
-            ret_v = measure_posterior_wall_retropulsion(
-                ct_2d, spacing_2d, lm_v,
-                exclude_mask=arch_m,
-                search_depth_mm=6.0,
-                max_gap_mm=2.5,
+            ret_v = (
+                {'delta_posterior_mm': 0.0}
+                if lvl in ANATOMICAL_REFERENCE_LEVELS
+                else measure_posterior_wall_retropulsion(
+                    ct_2d, spacing_2d, lm_v,
+                    exclude_mask=arch_m,
+                    canal_depth_mm=get_region_biomech_config(lvl)['canal_depth_mm'],
+                    search_depth_mm=6.0,
+                    max_gap_mm=2.5,
+                )
             )
-            dp_mask = measure_retropulsion_from_mask(b_m, spacing_2d, lm_v)
+            dp_mask = 0.0 if lvl in ANATOMICAL_REFERENCE_LEVELS else measure_retropulsion_from_mask(b_m, spacing_2d, lm_v)
             dp_ct = float(ret_v.get('delta_posterior_mm', 0.0))
             dp_v = min(dp_ct, dp_mask) if dp_mask > 0 else 0.0
             vertebrae_data.append({
@@ -610,9 +615,12 @@ def run_batch_diagnosis(
     raw_root: Path | str = ROOT / 'data/raw',
     output_root: Path | str = ROOT / 'data/output',
     categories: tuple[str, ...] | list[str] | None = None,
+    levels_scope: str = 'all',
 ) -> dict[str, Any]:
     """Run batch diagnosis in Production mode or strict 5-Fold Out-Of-Fold (OOF) mode."""
     import spinal_ct.morphometry as morph_mod
+
+    scope_levels = AOSPINE_TARGET_LEVELS if levels_scope == 't10-l5' else LEVELS
 
     gt_path = Path(raw_root) / 'data ngay 27.09.2026.csv'
     gt_map = load_ground_truth_map(gt_path)
@@ -796,6 +804,7 @@ def run_batch_diagnosis(
                 best_mask,
                 ct_img,
                 patient_id=slug,
+                spine_levels=scope_levels,
                 inference_engine=fold_engine,
                 prototype_bank=fold_bank,
             )
@@ -961,6 +970,7 @@ def run_batch_diagnosis(
     summary_file.parent.mkdir(parents=True, exist_ok=True)
     summary_payload = {
         'evaluation_mode': '5fold_oof' if oof else 'production',
+        'levels_scope': levels_scope,
         'singleton_isolated': singleton_isolated,
         'skipped_unlabeled_oof': skipped_unlabeled_oof,
         'total_cases': len(patients),
@@ -1011,6 +1021,7 @@ def main():
     parser.add_argument('--models-dir', type=str, default=str(ROOT / 'models'), help='Directory containing fold CNN checkpoints')
     parser.add_argument('--banks-dir', type=str, default=str(ROOT / 'data/processed/prototype_banks'), help='Directory containing per-fold prototype bank JSONs')
     parser.add_argument('--manifest', type=str, default=str(ROOT / 'data/processed/aospine_rois/manifest.json'), help='Path to ROI manifest JSON')
+    parser.add_argument('--levels-scope', choices=['all', 't10-l5'], default='all', help='Vertebra scope: all (C1-S1) or t10-l5')
     parser.add_argument('--output', type=str, default=None, help='Optional output summary JSON path')
     args = parser.parse_args()
 
@@ -1024,6 +1035,7 @@ def main():
         banks_dir=args.banks_dir,
         manifest_path=args.manifest,
         output_path=args.output,
+        levels_scope=args.levels_scope,
     )
 
 

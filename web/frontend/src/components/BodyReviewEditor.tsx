@@ -19,6 +19,7 @@ import type {
 } from '../types/diagnosis';
 import { BodyAdvancedTab } from './BodyAdvancedTab';
 import {
+  formatAiMode,
   formatDecimal,
   getMetricTone,
   getToneClasses,
@@ -66,6 +67,9 @@ const DOCTOR_CLASS_OPTIONS = [
 
 function severityDotColor(cls: string): string {
   const u = cls.toUpperCase();
+  if (u.includes('THAM CHIẾU') || u.includes('NGOÀI VÙNG') || u.includes('CHƯA ĐẶT')) {
+    return 'bg-slate-400';
+  }
   if (u === 'C' || u.startsWith('B3') || u.startsWith('B2') || u.startsWith('A4')) {
     return 'bg-red-500';
   }
@@ -73,12 +77,14 @@ function severityDotColor(cls: string): string {
     return 'bg-orange-500';
   }
   if (u.startsWith('A1')) return 'bg-amber-400';
-  if (u === 'CHƯA ĐẶT ĐỦ 6 MỐC') return 'bg-slate-400';
   return 'bg-emerald-500';
 }
 
 function severityBadgeClass(cls: string): string {
   const u = cls.toUpperCase();
+  if (u.includes('THAM CHIẾU') || u.includes('NGOÀI VÙNG') || u.includes('CHƯA')) {
+    return 'bg-slate-500 text-white border-slate-600';
+  }
   if (u === 'C' || u.startsWith('B3') || u.startsWith('B2') || u.startsWith('A4')) {
     return 'bg-red-600 text-white border-red-700';
   }
@@ -86,7 +92,6 @@ function severityBadgeClass(cls: string): string {
     return 'bg-orange-500 text-white border-orange-600';
   }
   if (u.startsWith('A1')) return 'bg-amber-500 text-white border-amber-600';
-  if (u.includes('CHƯA')) return 'bg-slate-500 text-white border-slate-600';
   return 'bg-emerald-600 text-white border-emerald-700';
 }
 
@@ -857,7 +862,8 @@ export function BodyReviewEditor({
           {levelsList.map((item) => {
             const active = item.level === currentLevel;
             const clsShown = item.doctor_confirmed_class || item.predicted_class;
-            const outOfScope = !item.is_target_aospine;
+            const isRef =
+              item.ai_mode === 'anatomical_reference' || !item.is_target_aospine;
             return (
               <button
                 key={item.level}
@@ -865,8 +871,8 @@ export function BodyReviewEditor({
                 disabled={busy}
                 onClick={() => setCurrentLevel(item.level)}
                 title={
-                  outOfScope
-                    ? 'Ngoài miền AI T10–L5 · Chỉ đo hình thái'
+                  isRef
+                    ? `${item.level}: Mốc tham chiếu giải phẫu`
                     : `${item.level}: ${clsShown}`
                 }
                 className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold transition cursor-pointer shrink-0 ${
@@ -874,14 +880,14 @@ export function BodyReviewEditor({
                     ? 'border-cyan-600 bg-cyan-700 text-white ring-1 ring-cyan-500'
                     : item.reviewed
                     ? 'border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                    : outOfScope
-                    ? 'border-slate-200 bg-slate-50 text-slate-500 opacity-65 hover:opacity-100'
+                    : isRef
+                    ? 'border-slate-200 bg-slate-50 text-slate-500 opacity-75 hover:opacity-100'
                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                 }`}
               >
                 <span
                   className={`h-2 w-2 rounded-full ${
-                    outOfScope ? 'bg-slate-400' : severityDotColor(clsShown)
+                    isRef ? 'bg-slate-400' : severityDotColor(clsShown)
                   }`}
                 />
                 <span>{item.level}</span>
@@ -946,7 +952,7 @@ export function BodyReviewEditor({
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <div className="text-[11px] font-semibold text-cyan-700 uppercase">
-                    Phân loại AO Spine (3 Trụ cột)
+                    Phân loại AO Spine · {formatAiMode(ao?.ai_mode || ao?.fusion_diagnostics?.ai_mode, session.level)}
                   </div>
                   <div className="text-base font-bold text-slate-900">
                     Đốt {session.level} {ao?.rank ? `· Hạng #${ao.rank}` : ''}

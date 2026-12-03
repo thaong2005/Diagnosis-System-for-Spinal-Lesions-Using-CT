@@ -14,6 +14,7 @@ import {
   type MprFocusTarget,
 } from './Mpr3DViewer';
 import {
+  formatAiMode,
   formatDecimal,
   formatInteger,
   formatSegmentationMode,
@@ -45,6 +46,13 @@ const CONFIRM_CLASS_OPTIONS = [
 
 function getSeverityBadgeClasses(predictedClass: string): string {
   const cls = predictedClass.toUpperCase();
+  if (
+    cls.includes('THAM CHIẾU') ||
+    cls.includes('NGOÀI VÙNG') ||
+    cls.includes('CHƯA ĐẶT')
+  ) {
+    return 'bg-slate-600 text-white border-slate-700';
+  }
   if (cls === 'C' || cls.startsWith('B3') || cls.startsWith('B2') || cls.startsWith('A4')) {
     return 'bg-red-600 text-white border-red-700';
   }
@@ -60,6 +68,13 @@ function getSeverityBadgeClasses(predictedClass: string): string {
 function getCardAccentClasses(predictedClass: string, isSelected: boolean): string {
   const cls = predictedClass.toUpperCase();
   const ring = isSelected ? 'ring-2 ring-cyan-600 border-cyan-600 shadow-sm' : 'border-slate-200';
+  if (
+    cls.includes('THAM CHIẾU') ||
+    cls.includes('NGOÀI VÙNG') ||
+    cls.includes('CHƯA ĐẶT')
+  ) {
+    return `${ring} ${isSelected ? 'bg-slate-100' : 'bg-slate-50/70 hover:bg-slate-100/70'}`;
+  }
   if (cls === 'C' || cls.startsWith('B3') || cls.startsWith('B2') || cls.startsWith('A4')) {
     return `${ring} ${isSelected ? 'bg-red-50/70' : 'bg-white hover:bg-red-50/40'}`;
   }
@@ -222,6 +237,10 @@ export function DiagnosisView({
   const dlProbs = fd.raw_p_dl || fd.dl_probs;
   const guards = fd.triggered_guards || [];
   const modifiers = selectedVertebra?.modifiers || [];
+  const selectedAiMode = selectedVertebra?.ai_mode || fd.ai_mode;
+  const selectedAiModeLabel = selectedVertebra
+    ? formatAiMode(selectedAiMode, selectedVertebra.level)
+    : '';
 
   const handleConfirmSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -418,7 +437,7 @@ export function DiagnosisView({
 
       {/* Main 2-Column Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Column: Tabbed Vertebrae Tables (T10-L5 vs C1-S1) */}
+        {/* Left Column: Tabbed Vertebrae Tables (Ranked AO Spine C1-S1 vs All Segmented) */}
         <div className="lg:col-span-5 space-y-5">
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
             <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-slate-100 p-1">
@@ -431,7 +450,7 @@ export function DiagnosisView({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                T10–L5 · 3 Trụ cột ({result.ranked_vertebrae.length})
+                Phân tầng AO Spine · C1–S1 ({result.ranked_vertebrae.length})
               </button>
               <button
                 type="button"
@@ -601,7 +620,7 @@ export function DiagnosisView({
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
                   <div>
                     <span className="text-xs font-semibold text-cyan-700 uppercase tracking-wide">
-                      Chi tiết Phân tích 3 Trụ cột AI
+                      Chi tiết Phân tích AI · {selectedAiModeLabel}
                     </span>
                     <h3 className="text-lg font-bold text-slate-900">
                       Đốt sống {selectedVertebra.level} (Hạng #{selectedVertebra.rank})
@@ -725,7 +744,12 @@ export function DiagnosisView({
                       <div className="rounded bg-white border border-slate-200 p-2">
                         <div className="text-[11px] text-slate-500">Lớp gợi ý</div>
                         <div className="font-bold text-slate-900 mt-0.5">
-                          {proto.predicted_class || 'Fallback'}
+                          {proto.predicted_class ||
+                            (selectedAiMode === 'anatomical_reference'
+                              ? 'Tham chiếu'
+                              : selectedAiMode === 'regional_2pillar'
+                              ? 'Chưa khớp mẫu'
+                              : 'Fallback')}
                         </div>
                       </div>
                       <div className="rounded bg-white border border-slate-200 p-2">
@@ -751,8 +775,12 @@ export function DiagnosisView({
                         <ProbabilityBar label="Di lệch trượt (p_trans)" value={dlProbs.p_trans} colorClass="bg-red-600" />
                       </div>
                     ) : (
-                      <div className="text-xs text-slate-500 py-4">
-                        Chạy chế độ Fallback (không có xác suất CNN trực tiếp cho đốt này).
+                      <div className="text-xs text-slate-500 py-4 leading-relaxed">
+                        {selectedAiMode === 'regional_2pillar'
+                          ? 'Chế độ 2 Trụ cột vùng cổ–ngực (CNN 2.5D chỉ huấn luyện & áp dụng trên T10–L5).'
+                          : selectedAiMode === 'anatomical_reference'
+                          ? 'Đốt sống mốc tham chiếu giải phẫu (không chạy CNN 2.5D).'
+                          : 'Chạy chế độ Fallback (không có xác suất CNN trực tiếp cho đốt này).'}
                       </div>
                     )}
                   </div>

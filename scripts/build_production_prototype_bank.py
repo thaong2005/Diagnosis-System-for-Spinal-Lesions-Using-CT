@@ -67,7 +67,7 @@ def build_production_prototype_bank(
     print("\n" + "=" * 60)
     print("PRODUCTION PROTOTYPE BANK SUMMARY")
     print("=" * 60)
-    print("Normal Prototypes by Level (T10-L5):")
+    print("Normal Prototypes by Level (C3-L5):")
     for lvl in SPINE_LEVELS:
         lvl_data = bank.normal_prototypes_by_level.get(lvl, {})
         cnt = lvl_data.get('count', 0)
