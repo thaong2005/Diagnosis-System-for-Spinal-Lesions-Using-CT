@@ -1,0 +1,11 @@
+[
+  {
+    "sample_id": "sample-01",
+    "title": "Ca mẫu ẩn danh #01 — Khảo sát cột sống ngực-thắt lưng",
+    "description": "Dữ liệu CT đã định vị sẵn nhãn đốt sống T10–L5 để demo suy luận 3 Trụ cột AI tức thì.",
+    "ct_path": "data/processed/case_053/ct_hu.npy",
+    "mask_path": "data/processed/case_053/localization_mc/vertebrae.nii.gz",
+    "series_uid": null,
+    "tags": ["T10-L5", "Pre-segmented", "Ẩn danh"]
+  }
+]
