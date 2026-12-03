@@ -1,76 +1,78 @@
 # Diagnosis System for Spinal Lesions Using CT
 
-Công cụ nghiên cứu để xem CT cột sống, phân đoạn/định vị đốt sống và đo hình
-dạng thân đốt trên vùng được người dùng kiểm tra. Chưa triển khai chẩn đoán
-tổn thương hoặc phân loại AO; cần đối chiếu phép đo với nhãn chuyên gia.
+Hệ thống hỗ trợ chẩn đoán tổn thương cột sống từ ảnh chụp CT (DICOM / NIfTI / NPY): dựng thể tích 3D trong hệ tọa độ LPS, tự động định vị 25 đốt sống `C1–S1`, đo hình thái thân đốt sống chuẩn hóa `256×256` kèm Monte Carlo diện tích (phát hiện Điểm Cùi chỏ), và phân loại chấn thương cột sống ngực–thắt lưng **`T10–L5`** theo chuẩn **AO Spine** bằng kiến trúc **Hợp nhất 3 Trụ cột AI**.
 
-## Bắt đầu
+Hệ thống hỗ trợ hai chế độ vận hành: **Web Hybrid Demo 1-click** (FastAPI + React/Vite/Tailwind) và **Desktop GUI** (PySide6). Kết quả suy luận mang tính hỗ trợ nghiên cứu và cần được bác sĩ kiểm tra, xác nhận.
 
-1. Cài môi trường theo [hướng dẫn Windows](docs/guides/windows_integration.md).
-2. Mở `start_demo.bat` hoặc chạy `.\.venv\Scripts\python.exe -m apps.demo`.
-3. Mở CT; chọn kết quả cũ được tìm thấy hoặc chạy định vị mới.
-4. Chọn Baseline/Consensus và một đốt, bấm **Đo thân đốt**.
-5. Kiểm tra mặt phẳng, vẽ/chỉnh mask thân đốt, đặt mốc nếu cần, xác nhận và đo.
-6. Lưu vào thư mục kết quả mới; có thể mở lại vùng và xuất JSON/CSV/ảnh/HTML.
+## Bắt đầu nhanh
 
-[Hướng dẫn sử dụng đầy đủ](docs/guides/User_guild.md) ·
-[Đo thân đốt và MC diện tích](docs/guides/body_morphometry.md).
+### Cách 1: Web Hybrid Demo (Khuyên dùng)
+1. Cài môi trường Python (`.venv`, `.venv-model`) theo [hướng dẫn Windows](docs/guides/windows_integration.md) và cài thêm gói Web:
+   ```powershell
+   .\.venv\Scripts\python.exe -m pip install -r web\backend\requirements-web.txt
+   ```
+2. Khởi chạy **1-click** (tự build `web/frontend/dist` nếu cần và mở trình duyệt tại `http://127.0.0.1:8000/`):
+   ```powershell
+   .\start_web_backend.bat
+   ```
+   *(Chế độ phát triển Hot-Reload Backend `:8000` + Vite `:5173`: chạy `.\start_web_dev.bat`.)*
+3. Tải lên tệp `.zip` DICOM / `.nii` / `.nii.gz` (chọn Series CT nếu có nhiều chuỗi) hoặc chọn ca mẫu cấu hình trong `demo_samples.local.json`.
+4. Xem ảnh **3D MPR** tương tác (Axial/Sagittal/Coronal), kiểm tra bảng phân loại **AO Spine (`C1–S1`, trọng tâm `T10–L5`)**, mở trình **Đo & Chỉnh thân đốt** để tinh chỉnh mask/6 mốc `AS..PI`, xem biểu đồ hội tụ Monte Carlo diện tích / LoG, xác nhận kết quả và tải báo cáo HTML độc lập.
 
-LoG nằm trong nhóm **Thử nghiệm LoG** ở cuối cửa sổ đo. Monte Carlo nhiễu HU
-nằm trong nhóm **Thử nghiệm nhiễu HU** ở demo chính; hai nhóm được thu gọn
-mặc định. MC diện tích là phép lấy mẫu điểm trên mask, có cấu hình riêng.
+### Cách 2: Desktop GUI (PySide6)
+1. Mở `start_demo.bat` hoặc chạy `.\.venv\Scripts\python.exe -m apps.demo`.
+2. Nạp CT, chọn kết quả cũ hoặc chạy định vị mới, mở **Đo thân đốt** (`apps/body_review.py`) để kiểm tra mặt phẳng, mask, 6 mốc, đo MC diện tích và phân loại AO Spine.
+3. Ca mẫu desktop được cấu hình trong `sample_config.py` (tạo từ `sample_config.example.py`, không đưa vào Git).
 
-Ca mẫu được cấu hình trong `sample_config.py`, tạo từ
-`sample_config.example.py`. Cấu hình cá nhân và dữ liệu không đưa vào Git.
+[Hướng dẫn sử dụng Desktop](docs/guides/User_guild.md) ·
+[Đo thân đốt và MC diện tích](docs/guides/body_morphometry.md) ·
+[Đặc tả kiến trúc AO Spine](docs/aospine_architecture_and_specification.md).
 
-## Phạm vi hiện tại
+## Phạm vi & Chức năng Hiện hành
 
 | Chức năng | Trạng thái |
 |---|---|
-| Đọc DICOM, NIfTI, NPY | Kiểm tra HU/geometry; xem ba mặt phẳng |
-| TotalSegmentator | Mask toàn đốt, tên đốt, ROI, thể tích; chạy được trên Windows CPU |
-| Vùng thân đốt 2D | Chọn mặt phẳng, vẽ/chỉnh/duyệt thủ công, đặt sáu mốc chiều cao |
-| Blob analysis và chuẩn hóa | Moment ellipse, diện tích/tỷ lệ/solidity/chiều cao; ảnh 128 × 128 giữ tỷ lệ |
-| MC diện tích | Lấy mẫu điểm, seed, sai số và hội tụ; đối chiếu đếm pixel |
-| LoG | Ứng viên tâm/thang đo; cần kiểm chứng, chưa tự động tạo mask thân đốt |
-| MC nhiễu HU | Baseline, consensus, disagreement và thống kê độ nhạy phân đoạn |
-| Đánh giá chuyên gia và phân loại AO | Chưa hoàn thành |
+| Đọc DICOM, NIfTI, NPY & chọn Series | Kiểm tra HU/geometry LPS, phát hiện nhiều series, ghép mảng `int16` mmap tiết kiệm RAM |
+| Định vị đốt sống (`C1–S1`) | TotalSegmentator `2.18.0` (chế độ chi tiết `1.5 mm` hoặc nhanh `3 mm`) + MC nhiễu HU qua CLI |
+| Vùng thân đốt 2D & 6 mốc (`AS..PI`) | Tách thân đốt/cung sau và đặt 6 mốc tự động hoặc chỉnh thủ công trên mặt phẳng LPS 3D |
+| Blob analysis & chuẩn hóa `256×256` | Moment ellipse, diện tích/tỷ lệ/solidity, chiều cao `Ha/Hm/Hp`, độ lồi tường sau `Δ_post` |
+| Monte Carlo diện tích (Elbow) | Lấy mẫu điểm đều `100–10,000,000`, Wilson 95% CI, tự động xác định Điểm Cùi chỏ |
+| Phân loại AO Spine 3 Trụ cột (`T10–L5`) | Pillar 1 (Luật mờ hình thái) + Pillar 2 (`AOSpinePrototypeBank`) + Pillar 3 (`DualStreamAOSpineNet`) + Biomechanical Guards |
+| Web Hybrid Demo (`web/`) | FastAPI + SQLite `JobStore` + React 19/Vite/Tailwind + 3D MPR + `BodyReviewEditor` + Xuất báo cáo HTML |
 
-và đánh giá LoG trên nhiều ca.
-[Đợt cải tiến UI và đo hiệu năng 31/10](docs/reports/2026-10-31-workflow.md).
-Kiểm thử phần mềm dùng dữ liệu tổng hợp; không thay thế đánh giá trên người.
-
-## Cấu trúc
+## Cấu trúc Dự án
 
 ```text
-apps/                 Demo chính, cửa sổ đo và công cụ giao diện phát triển
-spinal_ct/            Đọc ảnh, định vị, phép đo, Monte Carlo và schema
-tools/                CLI chuẩn bị dữ liệu, suy luận và đánh giá
-tests/                Kiểm thử tự động
-docs/guides/          Hướng dẫn đang áp dụng
-docs/reports/         Báo cáo kỹ thuật đã chọn lọc
-docs/archive/         Tài liệu lịch sử, có thể chứa yêu cầu đã thay đổi
-data/                 CT và kết quả cục bộ, không đưa vào Git
+spinal_ct/            Thư viện lõi: CT I/O, định vị, hình thái, MC, 3 Trụ cột AO Spine
+web/                  Web Hybrid Demo (backend FastAPI + frontend React/Vite/Tailwind)
+apps/                 Ứng dụng Desktop PySide6 (apps.demo, apps.body_review)
+scripts/              Pipeline batch 3 Trụ cột, huấn luyện CNN 2.5D, ablation & xuất báo cáo
+models/               Trọng số DualStreamAOSpineNet (.pt/.onnx) & aospine_prototype_bank.json
+tools/                CLI chuẩn bị dữ liệu, chạy TotalSegmentator và đánh giá hình thái
+tests/                Bộ kiểm thử tự động (unittest)
+docs/                 Đặc tả kiến trúc, hướng dẫn (guides/) và tài liệu lưu trữ (archive/)
+data/                 Dữ liệu CT và kết quả cục bộ (Git ignore)
+storage/              SQLite jobs.db và phiên chạy tạm của Web Backend (Git ignore)
 ```
 
-Môi trường `.venv` dành cho ứng dụng, `.venv-model` cho TotalSegmentator;
-trọng số ở `.tmp/totalsegmentator`. Workspace theo ngày là bản nháp/đầu ra
-cục bộ, được Git bỏ qua. [Quy tắc tổ chức](docs/architecture.md).
+Môi trường `.venv` dành cho ứng dụng/Web, `.venv-model` dành cho TotalSegmentator `2.18.0`; trọng số TotalSegmentator lưu tại `.tmp/totalsegmentator/`. Quy tắc chi tiết xem tại [Kiến trúc dự án](docs/architecture.md).
 
 ## Lệnh thường dùng
 
-Chạy các lệnh từ thư mục gốc, không cần activate môi trường:
+Chạy các lệnh từ thư mục gốc PowerShell, không cần kích hoạt môi trường:
 
 ```powershell
 .\.venv\Scripts\python.exe -m tools.inspect_dicom --input data/raw/case_demo
-.\.venv\Scripts\python.exe -m tools.prepare_ct --input data/raw/case_demo --output data/processed/case_demo
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m tools.localize_vertebrae --input data/processed/case_demo/ct_hu.npy --output data/processed/case_demo/localization --backend .\.venv-model\Scripts\TotalSegmentator.exe --device cpu --fast
+.\.venv\Scripts\python.exe -u -m unittest discover -s tests
 ```
 
-Chuẩn bị CT giữ HU và geometry; annotation tham chiếu được tạo riêng.
-Các CLI có `--help`; thư mục output phải mới.
+Để build Frontend Web:
+
+```powershell
+Set-Location web\frontend; npm run build
+```
 
 [Định vị đốt sống](docs/guides/vertebral_localization.md) ·
 [MC nhiễu HU](docs/guides/monte_carlo.md) ·
-[Công cụ phát triển](docs/guides/development_tools.md) ·
-[Kiểm chứng tối ưu 26/10/2026](docs/reports/2026-10-26-performance.md).
+[Công cụ phát triển](docs/guides/development_tools.md).

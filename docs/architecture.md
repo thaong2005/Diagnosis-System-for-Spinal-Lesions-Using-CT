@@ -1,72 +1,41 @@
-# Tổ chức dự án
+# Tổ chức & Kiến trúc Dự án
 
-Cập nhật: 02/11/2026.
+Cập nhật: 03/12/2026.
 
-## Luồng và mã đang dùng
+## Tổng quan Các Thành phần Đang dùng
 
-Giữ ba phần `apps/`, `spinal_ct/`, `tools/`, dùng `python -m` từ gốc dự án.
-`start_demo.bat` là điểm mở ứng dụng chính. Chưa cần đổi toàn bộ đường dẫn
-sang `src/` hoặc chia repository thành nhiều dịch vụ.
+Dự án tổ chức theo mô hình module Python dùng chung (`spinal_ct/`) kết hợp lớp ứng dụng Web (`web/`), Desktop (`apps/`), pipeline huấn luyện/đánh giá (`scripts/`) và công cụ CLI (`tools/`), gọi từ gốc repository bằng `python -m` hoặc bộ launcher `.bat`.
 
-| Thành phần | Trách nhiệm |
+| Thành phần | Trách nhiệm chính |
 |---|---|
-| `apps/demo.py` | Chọn CT, nhận diện bệnh nhân, chạy backend, xem kết quả và mở cửa sổ đo |
-| `apps/body_review.py` | Chọn mặt phẳng, chỉnh mask/mốc, xác nhận, đo, lưu audit trail |
-| `apps/tasks.py` | Lớp Worker chạy nền trên QThread cho các tác vụ đo và lưu |
-| `spinal_ct/ct_io.py` | HU, geometry, chuẩn hóa danh tính bệnh nhân (slugify, extract_patient_identifier) |
-| `spinal_ct/result_catalog.py` | Tìm kiếm kết quả định vị và đo thân đốt đệ quy, khử trùng lặp |
-| `spinal_ct/localization.py` | Ánh xạ nhãn mô hình, ROI/thể tích và preview |
-| `spinal_ct/review.py`, `overlays.py` | Kiểm tra CT–kết quả, lưới hiển thị và overlay |
-| `body_region.py`, `blob_analysis.py` | Mặt phẳng LPS, vùng thân đốt, hộp bao vuông và đặc trưng theo mm |
-| `blob_detection.py` | LoG thử nghiệm; kết quả phụ trợ cho người kiểm tra |
-| `area_monte_carlo.py` | Lấy mẫu điểm trên mask để ước lượng diện tích và tìm điểm cùi chỏ |
-| `monte_carlo.py` | Thêm nhiễu HU và tổng hợp phân đoạn; mục đích khác MC diện tích |
-| `morphometry.py`, `morphometry_render.py` | Trạng thái vùng, schema, lưu/mở, vẽ biểu đồ hội tụ và báo cáo |
-| `annotations.py`, `labels.py` | Annotation/nhãn phát triển; không làm đầu vào suy luận |
+| `spinal_ct/ct_io.py`, `localization.py`, `review.py`, `overlays.py` | Nạp DICOM/NIfTI/NPY, kiểm tra hình học LPS, ánh xạ 25 đốt `C1–S1`, resample lưới hiển thị và vẽ contour/preview |
+| `spinal_ct/body_region.py`, `blob_analysis.py`, `area_monte_carlo.py`, `morphometry.py`, `morphometry_render.py` | Mặt phẳng cắt `BodyPlane`, tách thân đốt/cung sau, 6 mốc chiều cao, chuẩn hóa `256×256`, MC diện tích (Elbow), chỉ số liên đốt `T10–L5` và render PACS |
+| `spinal_ct/aospine_rules.py`, `prototype_bank.py`, `aospine_dataset.py`, `aospine_model.py`, `aospine_fusion.py` | Kiến trúc 3 Trụ cột AO Spine: Luật mờ cơ sinh học (Pillar 1), Ngân hàng mẫu 2 bước (Pillar 2), CNN Dual-Stream 2.5D (Pillar 3) và Hợp nhất thích nghi + Biomechanical Guards |
+| `spinal_ct/blob_detection.py`, `monte_carlo.py`, `result_catalog.py` | LoG gợi ý tâm thân đốt; MC nhiễu HU qua CLI; quét thư mục kết quả cho Desktop app |
+| `web/backend/` (`main.py`, `pipeline.py`, `body_editor.py`, `job_store.py`, `config.py`) | Máy chủ FastAPI phục vụ 21 API routes + SPA tĩnh `web/frontend/dist`, hàng đợi SQLite `JobStore`, trích xuất Zip Slip an toàn, slice MPR nhị phân gzip (`int16`) và API đo thân đốt tương tác |
+| `web/frontend/src/` (`App.tsx`, `client.ts`, `clinicalFormat.ts`, 6 components) | Giao diện React 19 + TypeScript + Vite 6 + Tailwind v4: upload chunk ẩn danh, Modal chọn Series, 3D MPR (`S/I/A/P/R/L` + side callouts), chẩn đoán 3 Trụ cột và trình chỉnh sửa `BodyReviewEditor` / `BodyAdvancedTab` |
+| `scripts/` (`run_batch_diagnosis.py`, `export_patient_and_comparison_reports.py`, `train_aospine_25d.py`, `run_ablation_study.py`, `prepare_*`, ...) | Pipeline batch 54 ca, xuất báo cáo HTML/MD từng bệnh nhân, chuẩn bị Dual-ROI 5-fold, huấn luyện CNN 2.5D và nghiên cứu ablation |
+| `models/` | Trọng số đã huấn luyện `aospine_dualstream_best.pt` / `.onnx`, `aospine_prototype_bank.json`, `training_5fold_summary.json` |
+| `apps/` (`demo.py`, `body_review.py`, `tasks.py`, `ui_fonts.py`) | Ứng dụng Desktop PySide6 chạy song song ngoại tuyến (`start_demo.bat`), dùng `QThread` worker (`apps/tasks.py`) |
+| `tools/` (`localize_vertebrae.py`, `analyze_vertebral_body.py`, `evaluate_*`, ...) | CLI adapter gọi TotalSegmentator `2.18.0` trong `.venv-model` và các lệnh đánh giá/kiểm tra dữ liệu |
+| `tests/` | 24 tệp kiểm thử tự động (`unittest`), bao phủ lõi `spinal_ct/`, `web/backend/`, `apps/`, `scripts/` và `tools/` |
 
-Worker dùng chung ở `apps/tasks.py`; đo, LoG và lưu vùng dùng tác vụ nền với điều khiển chỉnh sửa tạm khóa. Kết quả được nhận lại trên luồng Qt chính. `spinal_ct/result_catalog.py` tìm kết quả/vùng theo fingerprint; mở kết quả vẫn xác thực geometry và toàn vẹn.
+## Quy ước Dữ liệu, Vận hành & Bảo mật
 
-Đọc CT ở QThread và suy luận bằng QProcess để demo tiếp tục phản hồi. Mask và
-phép đo gốc không đổi khi resample riêng lưới hiển thị. Kết quả định vị mới lưu
-label map/schema 2; vùng thân đốt là schema riêng, cần người dùng xác nhận.
+1. **Zero Label Leakage & Ẩn danh Web:**
+   - Adapter `tools/localize_vertebrae.py` và `web/backend/pipeline.py` chỉ truyền thể tích CT đã kiểm tra hình học vào TotalSegmentator; không dùng nhãn CSV làm đầu vào suy luận.
+   - Trên Web Hybrid Demo, lịch sử job (`GET /api/jobs`) và danh sách ca mẫu chỉ dùng mã job hoặc nhãn ẩn danh; `web/backend/demo_samples.local.json`, `.env`, `storage/`, `data/` và `sample_config.py` đều bị `.gitignore` chặn tuyệt đối.
+2. **Quản lý Trạng thái Đo thân đốt (`BodySession` / `BodyReviewEditor`):**
+   - Mặt phẳng cắt lưu trong hệ tọa độ vật lý LPS; lưới hiển thị và ảnh chuẩn hóa `256×256` được sinh độc lập mà không làm biến đổi voxel mask gốc.
+   - Thay đổi mask, 6 mốc `AS..PI` hoặc nhóm tuổi hủy trạng thái xác nhận (`approved`) và kích hoạt tính lại các chỉ số AO Spine liên đốt (`SpineSession`).
+3. **Lưu trữ & Môi trường Cục bộ (Git ignore):**
+   - `data/raw/`, `data/external/`, `data/processed/`, `data/output/<slug>/`: dữ liệu CT, ROI trung gian và kết quả theo bệnh nhân (`dinh_vi_cot_song/`, `do_than_dot/`).
+   - `storage/jobs/`: SQLite `jobs.db`, volume `ct_hu.npy` (`int16` `mmap_mode='r'`), `display_labels.npy` (`uint8`) và `body_sessions/`.
+   - `.venv/` (App & Web), `.venv-model/` (TotalSegmentator), `.tmp/totalsegmentator/` (trọng số model), `web/frontend/node_modules/` và `web/frontend/dist/`: không đưa vào Git.
 
-Thay ô mặt phẳng giữ vùng cũ đến khi áp dụng; hỗ trợ lưu/bỏ/hủy và quay về các thông số đã áp dụng.
-Thay mask/mốc/nhóm tuổi hủy xác nhận và bảng đo. Đổi tham số MC chỉ hủy bảng
-đo để tính lại. LoG có trạng thái riêng: đổi thông số bỏ ứng viên cũ, chạy lại
-không xóa phép đo trên mask. Mở vùng khôi phục mặt phẳng, nhóm tuổi, cấu hình
-LoG và N/seed; phép đo được tính lại khi người dùng yêu cầu.
+## Tài liệu Liên quan
 
-## Dữ liệu và tệp sinh ra
-
-- `data/raw/`, `data/processed/`: dữ liệu và kết quả chuẩn bị cục bộ.
-- `data/output/<slug>/`: cấu trúc lưu trữ chuẩn hóa theo từng bệnh nhân:
-  - `dinh_vi_cot_song/`: mỗi lượt định vị một thư mục `run_<resolution>_<timestamp>_<uuid>`.
-  - `do_than_dot/`: mỗi lượt đo thân đốt một thư mục `<level>_<timestamp>_<uuid>` lưu lịch sử (Audit Trail).
-- `data/demo_runs/`, `data/body_measurements/`: các thư mục kết quả cũ (được hỗ trợ đọc tương thích ngược).
-- `.venv`, `.venv-model`, `.tmp`: môi trường và cache cục bộ, được Git bỏ qua.
-- Thư mục `YYYY-MM-DD/`: workspace của từng phiên, gồm `work` và `outputs`,
-  được Git bỏ qua. Giữ workspace đang dùng để các chat/đường dẫn tiếp tục hoạt động.
-- `Expected_output/`: ảnh tham chiếu cục bộ; giữ lại đến khi đối chiếu nguồn.
-
-Không commit CT, ảnh ca bệnh, cấu hình cá nhân hoặc kết quả chứa dữ liệu bệnh
-nhân. Chỉ đưa báo cáo văn bản đã chọn lọc vào `docs/reports/`.
-
-## Tài liệu và công cụ lịch sử
-
-`README.md` chứa cách bắt đầu và phạm vi hiện tại.
-Hướng dẫn sử dụng toàn diện ở [`docs/guides/User_guild.md`](guides/User_guild.md).
-Hướng dẫn vận hành chuyên sâu ở `docs/guides/`, bằng chứng kỹ thuật ở `docs/reports/`.
-Tài liệu cũ được giữ ở `docs/archive/FS/` và `docs/archive/lesion_detection/`,
-có [mục lục archive](archive/README.md); không dùng các checkpoint cũ để suy ra tiến độ hiện tại.
-
-Các viewer độc lập và annotation 3D vẫn có chức năng riêng; xem
-[công cụ phát triển](guides/development_tools.md). Chưa gộp/xóa khi chưa thay
-thế đủ chức năng xuất ảnh và chuẩn bị nhãn.
-
-## Quy trình dọn và Git
-
-Lưu thay đổi tính năng thành một commit riêng, rồi commit phần tinh gọn.
-Kiểm tra danh sách staged, chạy test và xem lại message trước khi commit.
-Tệp trung gian lịch sử chỉ được dọn sau khi đóng gói và đối chiếu hash;
-bản sao và manifest ở workspace cục bộ. Không xóa dữ liệu hoặc trọng số
-chỉ vì có nhiều kết quả cùng ca.
+- Bắt đầu và lệnh chạy nhanh: [README.md](../README.md)
+- Đặc tả 3 Trụ cột AO Spine: [Đặc tả kiến trúc AO Spine](aospine_architecture_and_specification.md) và [Lộ trình triển khai](aospine_implementation_roadmap.md)
+- Hướng dẫn chuyên sâu: `docs/guides/` (`User_guild.md`, `body_morphometry.md`, `vertebral_localization.md`, `monte_carlo.md`, `windows_integration.md`, `development_tools.md`)
+- Tài liệu lịch sử đã đóng: [Mục lục archive](archive/README.md)
