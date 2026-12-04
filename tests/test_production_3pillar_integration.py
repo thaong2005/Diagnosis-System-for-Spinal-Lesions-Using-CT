@@ -419,20 +419,32 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
         from spinal_ct.aospine_fusion import fuse_vertebra_concept_probabilities
         from spinal_ct.aospine_rules import evaluate_aospine_decision_tree
 
-        # 1. C4 translation 3.9mm >= cervical 3.8mm -> Type C; L4 translation 4.0mm < lumbar 5.5mm -> Normal
+        # 1. C4 translation 3.9mm with vertebral body trauma (not is_body_intact) >= cervical 3.8mm -> Type C;
+        # L4 intact body with translation 4.0mm < lumbar threshold -> Normal
         c4_metrics = {
             'level': 'C4',
             'q_seg': 0.85,
             'delta_posterior_mm': 0.0,
             'isp_ratio': 1.0,
             'translation_mm': 3.9,
+            'relative_collapse_ratio': 0.82,
+            'ha_hp_ratio': 0.78,
+            'hm_hp_ratio': 0.90,
+            'upper_endplate_deformity_mm': 0.5,
+            'lower_endplate_deformity_mm': 0.5,
+        }
+        l4_metrics = {
+            'level': 'L4',
+            'q_seg': 0.85,
+            'delta_posterior_mm': 0.0,
+            'isp_ratio': 1.0,
+            'translation_mm': 4.0,
             'relative_collapse_ratio': 0.95,
             'ha_hp_ratio': 0.95,
             'hm_hp_ratio': 0.95,
             'upper_endplate_deformity_mm': 0.5,
             'lower_endplate_deformity_mm': 0.5,
         }
-        l4_metrics = dict(c4_metrics, level='L4', translation_mm=4.0)
 
         # Even if bogus OOD CNN probs are passed for C4, fusion must ignore them
         c4_probs, c4_diag = fuse_vertebra_concept_probabilities(
@@ -714,6 +726,58 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
             self.assertIn('pat_control', comp_txt)
             self.assertIn('pat_gamma_1972', comp_txt)
             self.assertIn('No fracture', comp_txt)
+
+    def test_phase51c_regional_prototype_min_sample_gate(self):
+        """Phase 5.1c: C3-T9 prototype predictions require normal count >= 25 (blocks C3=6, allows T8=30)."""
+        class _SparseBank:
+            def __init__(self):
+                self.normal_prototypes_by_level = {
+                    'C3': {'count': 6},
+                    'T8': {'count': 30},
+                    'T12': {'count': 60},
+                }
+
+            def predict(self, feats, level=None):
+                lvl = str(level).upper()
+                return {
+                    'level': lvl,
+                    'level_matched': True,
+                    'is_anomaly': True,
+                    'p_anomaly': 0.90,
+                    'predicted_class': 'A3',
+                    'reference_level': lvl,
+                    'class_probabilities': {'A3': 0.80, 'Normal': 0.10},
+                }
+
+        bank = _SparseBank()
+        mock_engine = MagicMock()
+        mock_engine.predict_batch.side_effect = lambda body_rois, arch_rois: (
+            [{'p_fracture': 0.05, 'p_pw': 0.05, 'p_ep2': 0.05, 'p_post_tb': 0.05, 'p_ant_tb': 0.05, 'p_trans': 0.05}
+             for _ in body_rois],
+            [],
+        )
+
+        # 1. Single-session checks (else branch)
+        s_c3_single = make_dummy_production_session('C3', fracture_type='normal')
+        s_c3_single.recompute_aospine_classification(prototype_bank=bank)
+        self.assertEqual(s_c3_single.aospine['fusion_diagnostics'].get('prototype_result'), {})
+
+        s_t8_single = make_dummy_production_session('T8', fracture_type='normal')
+        s_t8_single.recompute_aospine_classification(prototype_bank=bank)
+        self.assertEqual(s_t8_single.aospine['fusion_diagnostics'].get('prototype_result', {}).get('reference_level'), 'T8')
+
+        # 2. Multi-vertebra SpineSession check (target_sessions branch)
+        s_c3 = make_dummy_production_session('C3', fracture_type='normal')
+        s_t8 = make_dummy_production_session('T8', fracture_type='normal')
+        s_t12 = make_dummy_production_session('T12', fracture_type='normal')
+        spine = SpineSession(patient_id='PT_MIN_PROTO_COUNT')
+        spine.add_session(s_c3)
+        spine.add_session(s_t8)
+        spine.add_session(s_t12)
+        spine.recompute_aospine_classification(inference_engine=mock_engine, prototype_bank=bank)
+
+        self.assertEqual(s_c3.aospine['fusion_diagnostics'].get('prototype_result'), {})
+        self.assertEqual(s_t8.aospine['fusion_diagnostics'].get('prototype_result', {}).get('reference_level'), 'T8')
 
 
 if __name__ == '__main__':

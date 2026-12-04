@@ -872,6 +872,113 @@ class TestAOSpineMorphometry(unittest.TestCase):
         self.assertEqual(tip_c4['q_seg'], 1.0)
         self.assertAlmostEqual(tip_l1['q_seg'], 0.5, places=3)
 
+    def test_phase51_unreliable_neighbor_isolated_from_translation(self):
+        """Phase 5.1: neighbor with q_seg < 0.40 or crushed h_total < 0.35*median does not inject false slip."""
+        # Case A: T12 has q_seg=0.25 and shifted posterior by 7.0 mm; T11, L1, L2 are intact aligned.
+        def _rect(level: str, x0: float, y_bot: float, h: float = 20.0, q_seg: float = 0.90) -> dict:
+            return {
+                'level': level,
+                'q_seg': q_seg,
+                'landmarks': [
+                    [x0, y_bot + h], [x0, y_bot],
+                    [x0 + 10.0, y_bot + h], [x0 + 10.0, y_bot],
+                    [x0 + 20.0, y_bot + h], [x0 + 20.0, y_bot],
+                ],
+                'spinous_tip': [x0 + 40.0, y_bot + 0.25 * h],
+            }
+
+        verts_qseg = [
+            _rect('T11', 15.0, 90.0),
+            _rect('T12', 22.0, 62.0, q_seg=0.25),
+            _rect('L1', 15.0, 34.0),
+            _rect('L2', 15.0, 6.0),
+        ]
+        res_qseg = compute_intervertebral_metrics(verts_qseg)
+        by_lvl = {r['level']: r for r in res_qseg}
+        self.assertLess(by_lvl['T11']['translation_mm'], 0.5)
+        self.assertLess(by_lvl['L1']['translation_mm'], 0.5)
+
+        # Case B: T12 has fragmented tiny mask (h_total < 0.35 * median) + 7.0 mm offset; L1 stays intact & keeps rel_collapse
+        verts_tiny = [
+            _rect('T11', 15.0, 90.0, h=20.0),
+            _rect('T12', 22.0, 74.0, h=5.0, q_seg=0.80),
+            _rect('L1', 15.0, 34.0, h=20.0),
+            _rect('L2', 15.0, 6.0, h=20.0),
+        ]
+        res_tiny = compute_intervertebral_metrics(verts_tiny)
+        by_tiny = {r['level']: r for r in res_tiny}
+        self.assertLess(by_tiny['L1']['translation_mm'], 0.5)
+        # rel_collapse still uses original v_sup (T12 h_total=15) and v_inf (L2 h_total=60) -> 60 / 37.5 = 1.60
+        self.assertGreater(by_tiny['L1']['relative_collapse_ratio'], 1.2)
+
+    def test_phase51_kinematic_gap_wedge_compensation(self):
+        """Phase 5.1: internal wedge angle compensates isp_ratio when posterior disc is intact, not in true B2."""
+        # Superior endplate of T12 tilts steeply anteriorly (anterior 8 mm vs posterior 20 mm -> ha/hp = 0.40)
+        # while inferior disc space (pi_T12 - ps_L1) remains tight (5 mm, is_posterior_disc_intact=True).
+        t11_norm = {
+            'level': 'T11',
+            'landmarks': [[15.0, 95.0], [15.0, 75.0], [25.0, 95.0], [25.0, 75.0], [35.0, 95.0], [35.0, 75.0]],
+            'spinous_tip': [75.0, 80.0],
+        }
+        t12_wedge_intact_disc = {
+            'level': 'T12',
+            'landmarks': [[15.0, 56.0], [15.0, 48.0], [25.0, 62.0], [25.0, 48.0], [35.0, 68.0], [35.0, 48.0]],
+            'spinous_tip': [75.0, 53.0],
+        }
+        l1_intact = {
+            'level': 'L1',
+            'landmarks': [[15.0, 43.0], [15.0, 23.0], [25.0, 43.0], [25.0, 23.0], [35.0, 43.0], [35.0, 23.0]],
+            'spinous_tip': [75.0, 20.0],  # slightly widened spinous gap (~33 mm vs L1-L2 28 mm)
+        }
+        l2_norm = {
+            'level': 'L2',
+            'landmarks': [[15.0, 15.0], [15.0, -5.0], [25.0, 15.0], [25.0, -5.0], [35.0, 15.0], [35.0, -5.0]],
+            'spinous_tip': [75.0, -8.0],
+        }
+        res_wedge = compute_intervertebral_metrics([t11_norm, t12_wedge_intact_disc, l1_intact, l2_norm])
+        isp_intact = res_wedge[1]['isp_ratio']
+
+        # Now simulate true B2: same T12 wedge geometry, but L1 posterior corner distracted downward (d_post=12 mm > 6.5 mm and > 1.35 * d_ant=6.75 mm)
+        l1_b2 = {
+            'level': 'L1',
+            'landmarks': [[15.0, 43.0], [15.0, 23.0], [25.0, 40.0], [25.0, 23.0], [35.0, 36.0], [35.0, 23.0]],
+            'spinous_tip': [75.0, 20.0],
+        }
+        res_b2 = compute_intervertebral_metrics([t11_norm, t12_wedge_intact_disc, l1_b2, l2_norm])
+        isp_b2 = res_b2[1]['isp_ratio']
+        self.assertLess(isp_intact, 1.30)
+        self.assertGreater(isp_b2, isp_intact + 0.15)
+
+    def test_phase51_parasagittal_retropulsion_unlock_on_deformed_body(self):
+        """Phase 5.1: eccentric +/-4mm A3 retropulsion is unlocked when hm_hp < 0.82 while pedicles stay capped."""
+        shape = (80, 100)
+        ct_mid = np.full(shape, 50.0, dtype=np.float32)
+        body_mask = np.zeros(shape, dtype=bool)
+        body_mask[22:58, 15:46] = True
+        ct_mid[body_mask] = 400.0
+
+        # Eccentric posterior wall fragment in middle row band (rows 32..38, within 0.25..0.55 of [20..60]) on parasagittal +/-4mm
+        para_ct = ct_mid.copy()
+        para_ct[33:39, 46:52] = 450.0
+
+        # Case A: Intact body (ha_hp = 1.0, hm_hp = 1.0 >= 0.82) -> parasagittal capped to delta_mid
+        lm_intact = [[15.0, 58.0], [15.0, 22.0], [30.0, 58.0], [30.0, 22.0], [45.0, 58.0], [45.0, 22.0]]
+        ret_intact = measure_posterior_wall_retropulsion(
+            ct_mid, (1.0, 1.0), lm_intact,
+            body_mask=body_mask,
+            parasagittal_slices=[para_ct],
+        )
+        self.assertLess(ret_intact['delta_posterior_mm'], 1.5)
+
+        # Case B: Deformed A3 body (hm_hp = 22/36 = 0.61 < 0.82) -> parasagittal unlocked within safe middle row band
+        lm_deformed = [[15.0, 58.0], [15.0, 22.0], [30.0, 44.0], [30.0, 22.0], [45.0, 58.0], [45.0, 22.0]]
+        ret_deformed = measure_posterior_wall_retropulsion(
+            ct_mid, (1.0, 1.0), lm_deformed,
+            body_mask=body_mask,
+            parasagittal_slices=[para_ct],
+        )
+        self.assertGreaterEqual(ret_deformed['delta_posterior_mm'], 4.0)
+
 
 if __name__ == '__main__':
     unittest.main()

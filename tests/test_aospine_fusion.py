@@ -517,6 +517,150 @@ class TestAOSpineFusion(unittest.TestCase):
         res = fuse_and_classify_spine([intact_t11], [dl_norm], dl_model_trained=True, prototype_results_list=[proto_norm])
         self.assertEqual(res['ranked_vertebrae'][0]['predicted_class'], 'Normal')
 
+    def test_phase51_multimodal_normal_slip_and_guard_fixes(self):
+        """Phase 5.1: strong visual normal suppresses false lumbar slip while preserving severe bursts, B2, and C."""
+        # 1. Strong visual normal suppresses borderline physiological translation > trans_thresh (L4 trans=7.8 < 7.5+3.5)
+        slip_l4 = {
+            'level': 'L4',
+            'q_seg': 0.90,
+            'relative_collapse_ratio': 0.96,
+            'ha_hp_ratio': 1.00,
+            'hm_hp_ratio': 0.97,
+            'delta_posterior_mm': 0.5,
+            'isp_ratio': 1.15,
+            'translation_mm': 7.8,
+        }
+        proto_strong_norm = {'is_anomaly': False, 'p_anomaly': 0.20, 'predicted_class': 'Normal', 'class_probabilities': {'Normal': 0.90}}
+        dl_strong_norm = {'p_fracture': 0.12, 'p_pw': 0.10, 'p_post_tb': 0.10, 'p_ant_tb': 0.08, 'p_trans': 0.14, 'p_ep2': 0.10}
+        res_slip = fuse_and_classify_spine([slip_l4], [dl_strong_norm], dl_model_trained=True, prototype_results_list=[proto_strong_norm])
+        top_slip = res_slip['ranked_vertebrae'][0]
+        self.assertEqual(top_slip['predicted_class'], 'Normal')
+        self.assertFalse(any('Translation Floor Guard' in g for g in top_slip['fusion_diagnostics']['triggered_guards']))
+        self.assertTrue(any('Multimodal Normal Consensus' in g for g in top_slip['fusion_diagnostics']['triggered_guards']))
+
+        # True Type C (T12 ha_hp=2.03, trans=6.6) stays C
+        true_c_t12 = {
+            'level': 'T12', 'q_seg': 0.90, 'relative_collapse_ratio': 1.01,
+            'ha_hp_ratio': 2.03, 'hm_hp_ratio': 1.15, 'delta_posterior_mm': 4.7,
+            'isp_ratio': 1.00, 'translation_mm': 6.6,
+        }
+        res_c = fuse_and_classify_spine([true_c_t12], [dl_strong_norm], dl_model_trained=True, prototype_results_list=[proto_strong_norm])
+        self.assertEqual(res_c['ranked_vertebrae'][0]['predicted_class'], 'C')
+
+        # 2. Guard 7 preserves B2 when isp >= 1.55 and CNN strongly reports fracture (p_fracture >= 0.55)
+        b2_clear = {
+            'level': 'T12', 'q_seg': 0.85, 'relative_collapse_ratio': 0.82,
+            'ha_hp_ratio': 0.84, 'hm_hp_ratio': 0.85, 'delta_posterior_mm': 0.5,
+            'isp_ratio': 1.60, 'translation_mm': 0.5,
+        }
+        dl_b2 = {'p_fracture': 0.72, 'p_pw': 0.15, 'p_post_tb': 0.70, 'p_ant_tb': 0.05, 'p_trans': 0.10, 'p_ep2': 0.15}
+        proto_low_anom = {'is_anomaly': False, 'p_anomaly': 0.25, 'predicted_class': 'Normal', 'class_probabilities': {'Normal': 0.75}}
+        fused_g7, diag_g7 = fuse_vertebra_concept_probabilities(b2_clear, dl_probs=dl_b2, dl_model_trained=True, prototype_result=proto_low_anom)
+        self.assertFalse(any('Prototype Anomaly Gating' in g for g in diag_g7['triggered_guards']))
+        self.assertGreaterEqual(fused_g7['p_post_tb'], 0.65)
+
+        # 3. Guard 3 Concept Collapse fix: dl_pw >= 0.80 and (dl_pw - dl_tb) >= 0.15 prevents false B2; proto=A1/A3 caps S_post_tb
+        burst_collapse_ambig = {
+            'level': 'L1', 'q_seg': 0.88, 'relative_collapse_ratio': 0.70,
+            'ha_hp_ratio': 0.72, 'hm_hp_ratio': 0.74, 'delta_posterior_mm': 2.2,
+            'isp_ratio': 1.40, 'translation_mm': 0.5, 'upper_endplate_deformity_mm': 2.5, 'lower_endplate_deformity_mm': 0.5,
+        }
+        dl_burst_dom = {'p_fracture': 0.90, 'p_pw': 0.88, 'p_post_tb': 0.60, 'p_ant_tb': 0.05, 'p_trans': 0.08, 'p_ep2': 0.15}
+        proto_a3 = {'is_anomaly': True, 'p_anomaly': 0.82, 'predicted_class': 'A3', 'class_probabilities': {'A3': 0.68, 'A1': 0.15, 'B2': 0.05}}
+        fused_g3, diag_g3 = fuse_vertebra_concept_probabilities(burst_collapse_ambig, dl_probs=dl_burst_dom, dl_model_trained=True, prototype_result=proto_a3)
+        self.assertTrue(any('Burst vs B2 Consensus Guard' in g for g in diag_g3['triggered_guards']))
+        self.assertLessEqual(fused_g3['p_post_tb'], 0.25)
+
+        # 4. Guard 1 severe_visual_burst unclipped (not classic A1, rel_coll < 0.72, dl_pw >= 0.85, p_anom >= 0.50)
+        severe_burst_no_pw_rule = {
+            'level': 'L1', 'q_seg': 0.72, 'relative_collapse_ratio': 0.66,
+            'ha_hp_ratio': 0.72, 'hm_hp_ratio': 0.62, 'delta_posterior_mm': 0.7,
+            'isp_ratio': 1.05, 'translation_mm': 0.4,
+            'upper_endplate_deformity_mm': 2.8, 'lower_endplate_deformity_mm': 2.6,
+        }
+        dl_severe_pw = {'p_fracture': 0.92, 'p_pw': 0.94, 'p_post_tb': 0.10, 'p_ant_tb': 0.05, 'p_trans': 0.05, 'p_ep2': 0.85}
+        proto_burst = {'is_anomaly': True, 'p_anomaly': 0.78, 'predicted_class': 'A4', 'class_probabilities': {'A4': 0.80}}
+        fused_g1, diag_g1 = fuse_vertebra_concept_probabilities(severe_burst_no_pw_rule, dl_probs=dl_severe_pw, dl_model_trained=True, prototype_result=proto_burst)
+        self.assertFalse(any('Intact Wall Guard' in g for g in diag_g1['triggered_guards']))
+        self.assertGreater(fused_g1['p_pw'], 0.35)
+
+    def test_phase51b_regional_2pillar_intact_slip_and_proto_obliquity_guard(self):
+        """Phase 5.1b: regional_2pillar protects intact C3-T9 from false C/B2 while keeping true Type C."""
+        # 1. Intact T1 / C7 hinge with physiological/3mm mask step-off (trans=6.9mm < 7.5mm) stays non-C
+        intact_t1 = {
+            'level': 'T1', 'q_seg': 0.90, 'relative_collapse_ratio': 1.0,
+            'ha_hp_ratio': 1.0, 'hm_hp_ratio': 1.0, 'delta_posterior_mm': 0.0,
+            'isp_ratio': 0.90, 'translation_mm': 6.9,
+        }
+        proto_anom = {'is_anomaly': True, 'p_anomaly': 0.72, 'predicted_class': 'A1', 'class_probabilities': {'A1': 0.70}}
+        res_t1 = fuse_and_classify_spine([intact_t1], [None], dl_model_trained=True, prototype_results_list=[proto_anom])
+        top_t1 = res_t1['ranked_vertebrae'][0]
+        self.assertNotEqual(top_t1['predicted_class'], 'C')
+        self.assertLessEqual(top_t1['concept_probs']['p_trans'], 0.45)
+        self.assertTrue(any('Regional Intact Slip Guard' in g for g in top_t1['fusion_diagnostics']['triggered_guards']))
+
+        # 2a. True C6 dislocation with vertebral fracture (rel_coll=0.72, trans=5.0mm) -> C
+        c6_frac_c = {
+            'level': 'C6', 'q_seg': 0.85, 'relative_collapse_ratio': 0.72,
+            'ha_hp_ratio': 0.75, 'hm_hp_ratio': 0.76, 'delta_posterior_mm': 0.5,
+            'isp_ratio': 1.10, 'translation_mm': 5.0,
+        }
+        res_c6_frac = fuse_and_classify_spine([c6_frac_c], [None], dl_model_trained=True, prototype_results_list=[proto_anom])
+        self.assertEqual(res_c6_frac['ranked_vertebrae'][0]['predicted_class'], 'C')
+
+        # 2b. True C6 extreme dislocation (trans=8.5mm >= 7.5mm) even if body heights intact -> C
+        c6_extreme_c = {
+            'level': 'C6', 'q_seg': 0.90, 'relative_collapse_ratio': 0.95,
+            'ha_hp_ratio': 0.95, 'hm_hp_ratio': 0.96, 'delta_posterior_mm': 0.0,
+            'isp_ratio': 1.00, 'translation_mm': 8.5,
+        }
+        res_c6_ext = fuse_and_classify_spine([c6_extreme_c], [None], dl_model_trained=True, prototype_results_list=[proto_anom])
+        self.assertEqual(res_c6_ext['ranked_vertebrae'][0]['predicted_class'], 'C')
+
+        # 3. Intact T9 with Normal prototype (is_anomaly=False, p_anomaly=0.25) and isp_ratio=1.67
+        # triggers Thoracic Spinous Obliquity Guard and does NOT report B2
+        intact_t9_obl = {
+            'level': 'T9', 'q_seg': 0.88, 'relative_collapse_ratio': 0.92,
+            'ha_hp_ratio': 0.95, 'hm_hp_ratio': 0.95, 'delta_posterior_mm': 1.1,
+            'isp_ratio': 1.67, 'translation_mm': 1.0, 'anterior_disc_angle_deg': 2.0,
+        }
+        proto_t9_norm = {'is_anomaly': False, 'p_anomaly': 0.25, 'predicted_class': 'Normal', 'class_probabilities': {'Normal': 0.80}}
+        res_t9 = fuse_and_classify_spine([intact_t9_obl], [None], dl_model_trained=True, prototype_results_list=[proto_t9_norm])
+        top_t9 = res_t9['ranked_vertebrae'][0]
+        self.assertNotEqual(top_t9['predicted_class'], 'B2')
+        self.assertLessEqual(top_t9['concept_probs']['p_post_tb'], 0.35)
+        self.assertTrue(any('Thoracic Spinous Obliquity Guard' in g for g in top_t9['fusion_diagnostics']['triggered_guards']))
+
+        # 4. C7 with beveling endplate noise (rel_coll=1.03, ha_hp=0.95, hm_hp=1.58, up_def=3.2) -> ep_noise_thresh=6.5
+        # recognizes is_body_intact=True -> activates Regional Intact Slip Guard (not C)
+        c7_bevel = {
+            'level': 'C7', 'q_seg': 0.90, 'relative_collapse_ratio': 1.03,
+            'ha_hp_ratio': 0.95, 'hm_hp_ratio': 1.58,
+            'upper_endplate_deformity_mm': 3.2, 'lower_endplate_deformity_mm': 0.5,
+            'delta_posterior_mm': 0.0, 'isp_ratio': 0.90, 'translation_mm': 6.9,
+        }
+        res_c7 = fuse_and_classify_spine([c7_bevel], [None], dl_model_trained=True, prototype_results_list=[proto_anom])
+        top_c7 = res_c7['ranked_vertebrae'][0]
+        self.assertNotEqual(top_c7['predicted_class'], 'C')
+        self.assertTrue(any('Regional Intact Slip Guard' in g for g in top_c7['fusion_diagnostics']['triggered_guards']))
+
+        # 5. Intact T9 with domain-shift anomalous A3 prototype (not B2) and isp_ratio=1.67
+        # still activates Thoracic Spinous Obliquity Guard (not B2)
+        t9_shift = {
+            'level': 'T9', 'q_seg': 0.88, 'relative_collapse_ratio': 0.91,
+            'ha_hp_ratio': 0.92, 'hm_hp_ratio': 0.92,
+            'delta_posterior_mm': 1.1, 'isp_ratio': 1.67, 'translation_mm': 0.5,
+        }
+        proto_t9_a3 = {
+            'is_anomaly': True, 'p_anomaly': 0.85, 'predicted_class': 'A3',
+            'class_probabilities': {'A3': 0.60, 'B2': 0.15},
+        }
+        res_t9_shift = fuse_and_classify_spine([t9_shift], [None], dl_model_trained=True, prototype_results_list=[proto_t9_a3])
+        top_t9_shift = res_t9_shift['ranked_vertebrae'][0]
+        self.assertNotEqual(top_t9_shift['predicted_class'], 'B2')
+        self.assertLessEqual(top_t9_shift['concept_probs']['p_post_tb'], 0.35)
+        self.assertTrue(any('Thoracic Spinous Obliquity Guard' in g for g in top_t9_shift['fusion_diagnostics']['triggered_guards']))
+
 
 if __name__ == '__main__':
     unittest.main()

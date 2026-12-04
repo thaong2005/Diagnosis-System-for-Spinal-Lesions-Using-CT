@@ -627,29 +627,60 @@ def rank_and_classify_spine(
         evaluations.append(res)
 
     # Smart intervertebral pairing resolution for B2/B3/C
-    # Avoid duplicate B2/B3 diagnosis on pristine adjacent vertebra
+    # Avoid duplicate B2/B3/C diagnosis on pristine adjacent vertebra
     for i in range(n):
         curr_eval = evaluations[i]
-        if curr_eval['predicted_class'] in ('B2', 'B3'):
-            curr_frac = curr_eval['concept_probs']['p_fracture']
-            curr_pw = curr_eval['concept_probs']['p_pw']
+        if curr_eval['predicted_class'] in ('B2', 'B3', 'C'):
+            curr_cprobs = curr_eval['concept_probs']
+            curr_raw = curr_eval.get('raw_metrics') or {}
+            curr_frac = float(curr_cprobs.get('p_fracture', 0.0))
+            curr_rel_coll = float(curr_raw.get('relative_collapse_ratio', 1.0))
+            curr_delta_pw = float(curr_raw.get('delta_posterior_mm', 0.0))
+            curr_p_anom = curr_cprobs.get('p_anomaly')
+            curr_body_injured = (
+                curr_frac >= 0.50
+                or curr_rel_coll < 0.82
+                or curr_delta_pw >= 2.0
+                or (curr_p_anom is not None and float(curr_p_anom) >= 0.55)
+            )
+            if not curr_body_injured:
+                continue
 
             # Check neighbors
             for neighbor_idx in (i - 1, i + 1):
                 if 0 <= neighbor_idx < n:
                     neigh_eval = evaluations[neighbor_idx]
-                    neigh_frac = neigh_eval['concept_probs']['p_fracture']
-                    neigh_pw = neigh_eval['concept_probs']['p_pw']
+                    if neigh_eval['predicted_class'] not in ('B2', 'B3', 'C'):
+                        continue
+                    neigh_cprobs = neigh_eval['concept_probs']
+                    neigh_raw = neigh_eval.get('raw_metrics') or {}
+                    neigh_frac = float(neigh_cprobs.get('p_fracture', 0.0))
+                    neigh_pw = float(neigh_cprobs.get('p_pw', 0.0))
+                    neigh_rel_coll = float(neigh_raw.get('relative_collapse_ratio', 1.0))
+                    neigh_ha = float(neigh_raw.get('ha_hp_ratio', 1.0))
+                    neigh_hm = float(neigh_raw.get('hm_hp_ratio', 1.0))
+                    neigh_delta_pw = float(neigh_raw.get('delta_posterior_mm', 0.0))
+                    neigh_p_anom = neigh_cprobs.get('p_anomaly')
 
-                    # If neighbor has pristine body while current vertebra is fractured:
-                    if curr_frac >= 0.50 and neigh_frac < 0.25 and neigh_pw < 0.25:
-                        if neigh_eval['predicted_class'] in ('B2', 'B3'):
-                            # Demote neighbor to Normal with adjacent note
-                            neigh_eval['predicted_class'] = 'Normal'
-                            neigh_eval['confidence'] = round(float(neigh_eval['class_probabilities'].get('Normal', 0.70)), 4)
-                            neigh_eval['clinical_rationale_vi'] = (
-                                f"{neigh_eval['level']} - Đốt lành tiếp giáp khe tổn thương dải căng của {curr_eval['level']}."
-                            )
+                    neigh_body_intact = (
+                        (neigh_frac < 0.25 and neigh_pw < 0.25)
+                        or (
+                            neigh_rel_coll >= 0.90
+                            and neigh_ha >= 0.82
+                            and neigh_hm >= 0.82
+                            and neigh_delta_pw < 1.5
+                            and (neigh_p_anom is None or float(neigh_p_anom) < 0.35)
+                        )
+                    )
+
+                    # If neighbor has pristine body while current vertebra is injured:
+                    if neigh_body_intact:
+                        # Demote neighbor to Normal with adjacent note
+                        neigh_eval['predicted_class'] = 'Normal'
+                        neigh_eval['confidence'] = round(float(neigh_eval['class_probabilities'].get('Normal', 0.70)), 4)
+                        neigh_eval['clinical_rationale_vi'] = (
+                            f"{neigh_eval['level']} - Đốt lành tiếp giáp khe tổn thương dải căng/di lệch của {curr_eval['level']}."
+                        )
 
     # Calculate lesion severity score across whole-spine classifiable levels (C3-L5);
     # keep anatomical references (C1, C2, S1) and truncated vertebrae excluded from lesion ranking.
@@ -688,6 +719,15 @@ def rank_and_classify_spine(
         anomaly_bonus = min(0.20, max(0.0, p_anom - 0.40) * 0.4)
 
         score = base_w * p_abnormal * (0.50 + 0.50 * conf) + pw_bonus + collapse_bonus + anomaly_bonus
+        raw_m = ev.get('raw_metrics') or {}
+        if (
+            cls_name != 'B3'
+            and rel_coll >= 0.92
+            and min(float(raw_m.get('ha_hp_ratio', 1.0)), float(raw_m.get('hm_hp_ratio', 1.0))) >= 0.85
+            and 'p_anomaly' in ev.get('concept_probs', {})
+            and p_anom < 0.35
+        ):
+            score *= 0.75
         ev['lesion_severity_score'] = round(float(np.clip(score, 0.0, 1.0)), 4)
 
     # Sort descending by severity score, placing excluded/reference levels at the end

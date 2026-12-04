@@ -31,6 +31,27 @@ from spinal_ct.aospine_fusion import fuse_and_classify_spine
 LANDMARK_NAMES = ('anterior_superior', 'anterior_inferior', 'middle_superior',
                   'middle_inferior', 'posterior_superior', 'posterior_inferior')
 
+MIN_REGIONAL_PROTOTYPE_NORMAL_COUNT = 25
+
+
+def _is_regional_prototype_reliable(bank: Any, level: str, proto_res: dict[str, Any] | None) -> bool:
+    """Allow C3-T9 prototype predictions only when matched to a level with sufficient normal samples."""
+    if not proto_res:
+        return False
+    lvl_u = str(level).upper()
+    if lvl_u in THORACOLUMBAR_CNN_LEVELS:
+        return True
+    if not bool(proto_res.get('level_matched')):
+        return False
+    normals_map = getattr(bank, 'normal_prototypes_by_level', None)
+    if isinstance(normals_map, dict):
+        entry = normals_map.get(lvl_u)
+        if not isinstance(entry, dict):
+            return False
+        n_cnt = int(entry.get('count', entry.get('n_samples', 0)) or 0)
+        return n_cnt >= MIN_REGIONAL_PROTOTYPE_NORMAL_COUNT
+    return True
+
 
 @dataclass(frozen=True)
 class BodyAutoParams:
@@ -727,9 +748,13 @@ def measure_posterior_wall_retropulsion(
         curr_pi = curr_vert_landmarks.get('posterior_inferior')
         curr_as = curr_vert_landmarks.get('anterior_superior')
         curr_ai = curr_vert_landmarks.get('anterior_inferior')
+        curr_ms = curr_vert_landmarks.get('middle_superior')
+        curr_mi = curr_vert_landmarks.get('middle_inferior')
     elif isinstance(curr_vert_landmarks, (list, tuple)) and len(curr_vert_landmarks) >= 6:
         curr_as = curr_vert_landmarks[0]
         curr_ai = curr_vert_landmarks[1]
+        curr_ms = curr_vert_landmarks[2]
+        curr_mi = curr_vert_landmarks[3]
         curr_ps = curr_vert_landmarks[4]
         curr_pi = curr_vert_landmarks[5]
     else:
@@ -737,6 +762,16 @@ def measure_posterior_wall_retropulsion(
 
     if curr_ps is None or curr_pi is None:
         raise ValueError('Current vertebra must have valid posterior_superior and posterior_inferior landmarks.')
+
+    ha_hp_curr = 1.0
+    hm_hp_curr = 1.0
+    if all(pt is not None and len(pt) >= 2 for pt in (curr_as, curr_ai, curr_ms, curr_mi, curr_ps, curr_pi)):
+        hp_curr = float(np.hypot(float(curr_ps[0]) - float(curr_pi[0]), float(curr_ps[1]) - float(curr_pi[1])))
+        if hp_curr > 1e-4:
+            ha_curr = float(np.hypot(float(curr_as[0]) - float(curr_ai[0]), float(curr_as[1]) - float(curr_ai[1])))
+            hm_curr = float(np.hypot(float(curr_ms[0]) - float(curr_mi[0]), float(curr_ms[1]) - float(curr_mi[1])))
+            ha_hp_curr = ha_curr / hp_curr
+            hm_hp_curr = hm_curr / hp_curr
 
     if upper_vert_pi is not None and lower_vert_ps is not None:
         p_ref_lower = [float(lower_vert_ps[0]), float(lower_vert_ps[1])]
@@ -899,7 +934,10 @@ def measure_posterior_wall_retropulsion(
         r_span = max(1, r_end - r_start)
         para_r_start = max(r_start, int(np.floor(r_start + 0.25 * r_span)))
         para_r_end = min(r_end, int(np.ceil(r_start + 0.55 * r_span)) + 1)
-        para_cap = max(float(delta_mid), float(dp_mask) if dp_mask is not None else 0.0)
+        if min(ha_hp_curr, hm_hp_curr) < 0.82:
+            para_cap = None
+        else:
+            para_cap = max(float(delta_mid), float(dp_mask) if dp_mask is not None else 0.0)
 
     for p_arr in para_slices:
         p_max, p_pt = _scan_slice_rows(p_arr, para_r_start, para_r_end, record_mask=False, cap_delta=para_cap)
@@ -1139,6 +1177,24 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
             return None
         return parsed[target]
 
+    valid_h_totals = [
+        float(p['h_total'])
+        for p in parsed
+        if not p.get('is_fov_truncated') and not _is_ref_level(p['raw'].get('level')) and float(p['h_total']) > 0
+    ]
+    median_h_total = float(np.median(valid_h_totals)) if valid_h_totals else 0.0
+
+    def _is_alignment_neighbor_reliable(neigh: dict | None) -> bool:
+        if neigh is None:
+            return False
+        if float(neigh['raw'].get('q_seg', 1.0)) < 0.40:
+            return False
+        if median_h_total > 0 and float(neigh['h_total']) < 0.35 * median_h_total:
+            return False
+        if float(neigh['heights'].get('anterior_posterior_ratio', 1.0)) > 1.8:
+            return False
+        return True
+
     has_any_lps = any(p.get('spinous_tip_lps') is not None or p.get('landmarks_lps') is not None for p in parsed)
 
     def _get_tip_pt(item_parsed: dict) -> np.ndarray | None:
@@ -1254,9 +1310,31 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
         # In B2 distraction, posterior disc and ligament complex are torn and widened (d_post > 1.35 * d_ant AND d_post > 7.0mm)
         is_posterior_disc_intact = (d_post <= 1.35 * max(d_ant, 1.0) or d_post <= 6.5)
 
+        def _internal_wedge_angle(
+            v_item: dict,
+            as_pt: np.ndarray,
+            ps_pt: np.ndarray,
+            ai_pt: np.ndarray,
+            pi_pt: np.ndarray,
+        ) -> float:
+            if float(v_item['heights'].get('anterior_posterior_ratio', 1.0)) >= 0.85:
+                return 0.0
+            v_top = ps_pt - as_pt
+            v_bot = pi_pt - ai_pt
+            n_top = float(np.linalg.norm(v_top))
+            n_bot = float(np.linalg.norm(v_bot))
+            if n_top <= 1e-4 or n_bot <= 1e-4:
+                return 0.0
+            cos_w = float(np.clip(np.dot(v_top, v_bot) / (n_top * n_bot), -1.0, 1.0))
+            return float(np.arccos(cos_w))
+
         delta_ang = 0.0
-        if is_posterior_disc_intact and delta_th > 0.0:
-            delta_ang = l_arm * np.sin(delta_th)
+        if is_posterior_disc_intact:
+            wedge_sup = _internal_wedge_angle(v_sup, as_sup, ps_sup, ai_sup, pi_sup)
+            wedge_inf = _internal_wedge_angle(v_inf, as_inf, ps_inf, ai_inf, pi_inf)
+            delta_th += min(0.5 * max(wedge_sup, wedge_inf), float(np.deg2rad(12.0)))
+            if delta_th > 0.0:
+                delta_ang = l_arm * np.sin(delta_th)
 
         d_sp_eff = max(d_sp - delta_ang, d_b * 0.70)
         norm_g = d_sp_eff / max(d_b, 15.0)
@@ -1522,31 +1600,38 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
         disc_open_ratio = max(disc_ratios) if disc_ratios else 1.0
 
         # c) Translation mm (Type C: step-off perpendicular to vertebral wall tangents & spinal trajectory)
+        v_sup_align = v_sup if _is_alignment_neighbor_reliable(v_sup) else None
+        v_inf_align = v_inf if _is_alignment_neighbor_reliable(v_inf) else None
+
         trans_candidates: list[float] = []
-        if v_sup:
-            trans_candidates.append(_calc_step_off(v_sup, curr))
-        if v_inf:
-            trans_candidates.append(_calc_step_off(curr, v_inf))
+        if v_sup_align:
+            trans_candidates.append(_calc_step_off(v_sup_align, curr))
+        if v_inf_align:
+            trans_candidates.append(_calc_step_off(curr, v_inf_align))
 
         step_raw = max(trans_candidates) if trans_candidates else 0.0
 
         # Curvature compensation: if enclosed by both adjacent neighbors in a sequence (excluding reference levels)
-        if v_sup and v_inf and not _is_ref_level(v_sup['raw'].get('level')) and not _is_ref_level(v_inf['raw'].get('level')):
-            if curr.get('landmarks_lps') and v_sup.get('landmarks_lps') and v_inf.get('landmarks_lps'):
-                c_sup = np.mean(v_sup['landmarks_lps'], axis=0)
-                c_inf = np.mean(v_inf['landmarks_lps'], axis=0)
+        if (
+            v_sup_align and v_inf_align
+            and not _is_ref_level(v_sup_align['raw'].get('level'))
+            and not _is_ref_level(v_inf_align['raw'].get('level'))
+        ):
+            if curr.get('landmarks_lps') and v_sup_align.get('landmarks_lps') and v_inf_align.get('landmarks_lps'):
+                c_sup = np.mean(v_sup_align['landmarks_lps'], axis=0)
+                c_inf = np.mean(v_inf_align['landmarks_lps'], axis=0)
                 c_curr = np.mean(curr['landmarks_lps'], axis=0)
 
-                a_sup = 0.5 * (np.array(v_sup['landmarks_lps'][0], dtype=float) + np.array(v_sup['landmarks_lps'][1], dtype=float))
-                a_inf = 0.5 * (np.array(v_inf['landmarks_lps'][0], dtype=float) + np.array(v_inf['landmarks_lps'][1], dtype=float))
+                a_sup = 0.5 * (np.array(v_sup_align['landmarks_lps'][0], dtype=float) + np.array(v_sup_align['landmarks_lps'][1], dtype=float))
+                a_inf = 0.5 * (np.array(v_inf_align['landmarks_lps'][0], dtype=float) + np.array(v_inf_align['landmarks_lps'][1], dtype=float))
                 a_curr = 0.5 * (np.array(curr['landmarks_lps'][0], dtype=float) + np.array(curr['landmarks_lps'][1], dtype=float))
             else:
-                c_sup = np.array(v_sup['centroid_xy'], dtype=float)
-                c_inf = np.array(v_inf['centroid_xy'], dtype=float)
+                c_sup = np.array(v_sup_align['centroid_xy'], dtype=float)
+                c_inf = np.array(v_inf_align['centroid_xy'], dtype=float)
                 c_curr = np.array(curr['centroid_xy'], dtype=float)
 
-                a_sup = 0.5 * (np.array(v_sup['as_pt'], dtype=float) + np.array(v_sup['ai_pt'], dtype=float))
-                a_inf = 0.5 * (np.array(v_inf['as_pt'], dtype=float) + np.array(v_inf['ai_pt'], dtype=float))
+                a_sup = 0.5 * (np.array(v_sup_align['as_pt'], dtype=float) + np.array(v_sup_align['ai_pt'], dtype=float))
+                a_inf = 0.5 * (np.array(v_inf_align['as_pt'], dtype=float) + np.array(v_inf_align['ai_pt'], dtype=float))
                 a_curr = 0.5 * (np.array(curr['as_pt'], dtype=float) + np.array(curr['ai_pt'], dtype=float))
 
             u = c_sup - c_inf
@@ -1593,22 +1678,22 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
 
         # Global (i-1, i+1) posterior-wall continuity check for severely wedged/collapsed vertebrae (e.g. B2)
         if (
-            v_sup and v_inf
-            and not _is_ref_level(v_sup['raw'].get('level'))
-            and not _is_ref_level(v_inf['raw'].get('level'))
+            v_sup_align and v_inf_align
+            and not _is_ref_level(v_sup_align['raw'].get('level'))
+            and not _is_ref_level(v_inf_align['raw'].get('level'))
             and rel_collapse < 0.72
             and ha_val < 0.65
         ):
-            if v_sup.get('landmarks_lps') and v_inf.get('landmarks_lps'):
-                c_sup_g = np.mean(v_sup['landmarks_lps'], axis=0)[1:]
-                c_inf_g = np.mean(v_inf['landmarks_lps'], axis=0)[1:]
-                pi_sup_g = np.array(v_sup['landmarks_lps'][5], dtype=float)[1:]
-                ps_inf_g = np.array(v_inf['landmarks_lps'][4], dtype=float)[1:]
+            if v_sup_align.get('landmarks_lps') and v_inf_align.get('landmarks_lps'):
+                c_sup_g = np.mean(v_sup_align['landmarks_lps'], axis=0)[1:]
+                c_inf_g = np.mean(v_inf_align['landmarks_lps'], axis=0)[1:]
+                pi_sup_g = np.array(v_sup_align['landmarks_lps'][5], dtype=float)[1:]
+                ps_inf_g = np.array(v_inf_align['landmarks_lps'][4], dtype=float)[1:]
             else:
-                c_sup_g = np.array(v_sup['centroid_xy'], dtype=float)
-                c_inf_g = np.array(v_inf['centroid_xy'], dtype=float)
-                pi_sup_g = np.array(v_sup['pi_pt'], dtype=float)
-                ps_inf_g = np.array(v_inf['ps_pt'], dtype=float)
+                c_sup_g = np.array(v_sup_align['centroid_xy'], dtype=float)
+                c_inf_g = np.array(v_inf_align['centroid_xy'], dtype=float)
+                pi_sup_g = np.array(v_sup_align['pi_pt'], dtype=float)
+                ps_inf_g = np.array(v_inf_align['ps_pt'], dtype=float)
             u_glob = c_sup_g - c_inf_g
             len_ug = float(np.linalg.norm(u_glob))
             if len_ug > 1e-4:
@@ -1624,11 +1709,11 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
             c_curr_lps = np.mean(curr['landmarks_lps'], axis=0)
             x_curr = float(c_curr_lps[0])
             z_curr = float(c_curr_lps[2])
-            has_sup_lps = bool(v_sup and not _is_ref_level(v_sup['raw'].get('level')) and v_sup.get('landmarks_lps'))
-            has_inf_lps = bool(v_inf and not _is_ref_level(v_inf['raw'].get('level')) and v_inf.get('landmarks_lps'))
+            has_sup_lps = bool(v_sup_align and not _is_ref_level(v_sup_align['raw'].get('level')) and v_sup_align.get('landmarks_lps'))
+            has_inf_lps = bool(v_inf_align and not _is_ref_level(v_inf_align['raw'].get('level')) and v_inf_align.get('landmarks_lps'))
             if has_sup_lps and has_inf_lps:
-                c_sup_lps = np.mean(v_sup['landmarks_lps'], axis=0)
-                c_inf_lps = np.mean(v_inf['landmarks_lps'], axis=0)
+                c_sup_lps = np.mean(v_sup_align['landmarks_lps'], axis=0)
+                c_inf_lps = np.mean(v_inf_align['landmarks_lps'], axis=0)
                 dz_si = float(c_sup_lps[2] - c_inf_lps[2])
                 if abs(dz_si) > 1e-4:
                     t_z = float((z_curr - c_inf_lps[2]) / dz_si)
@@ -1640,10 +1725,10 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
                 dx_cands = []
                 if has_global_coronal_slope:
                     if has_sup_lps:
-                        c_adj = np.mean(v_sup['landmarks_lps'], axis=0)
+                        c_adj = np.mean(v_sup_align['landmarks_lps'], axis=0)
                         dx_cands.append(abs((x_curr - float(c_adj[0])) - global_dx_dz * (z_curr - float(c_adj[2]))))
                     if has_inf_lps:
-                        c_adj = np.mean(v_inf['landmarks_lps'], axis=0)
+                        c_adj = np.mean(v_inf_align['landmarks_lps'], axis=0)
                         dx_cands.append(abs((x_curr - float(c_adj[0])) - global_dx_dz * (z_curr - float(c_adj[2]))))
                 coronal_step_mm = max(dx_cands) if dx_cands else 0.0
             if coronal_step_mm >= 3.8:
@@ -2036,7 +2121,13 @@ class BodySession:
             ha_hp = float(h.get('anterior_posterior_ratio', 1.0))
             hm_hp = float(h.get('middle_posterior_ratio', 1.0))
             up_d, lo_d = compute_endplate_deformities(self.landmarks, body_mask=self.mask, spacing_mm=self.plane.spacing_xy_mm)
-            is_intact_body = (ha_hp >= 0.80 and hm_hp >= 0.80 and up_d < 2.0 and lo_d < 2.0)
+            ep_noise_thresh_retro = 2.0
+            if cfg_retro['ai_mode'] == 'regional_2pillar' and min(ha_hp, hm_hp) >= 0.84:
+                ep_noise_thresh_retro = 3.2
+            is_intact_body = (
+                ha_hp >= 0.80 and hm_hp >= 0.80
+                and up_d < ep_noise_thresh_retro and lo_d < ep_noise_thresh_retro
+            )
             # Cervicothoracic (C3-T9) posterior-corner rib-head/kyphotic beveling makes Hp short (hm_hp >= 1.25)
             # without central burst crush, producing phantom posterior-wall convexity behind PS/PI.
             is_regional_bevel_artifact = (
@@ -2279,7 +2370,7 @@ class BodySession:
                                 and getattr(s, '_cached_proto_result', None) is not None
                             ):
                                 res_cached = s._cached_proto_result
-                                if lvl_s in THORACOLUMBAR_CNN_LEVELS or bool(res_cached.get('level_matched')):
+                                if _is_regional_prototype_reliable(bank, lvl_s, res_cached):
                                     proto_results_map[s.level] = res_cached
                             else:
                                 rois = s.extract_dualstream_rois()
@@ -2290,7 +2381,7 @@ class BodySession:
                                         if not custom_bank_supplied:
                                             s._cached_proto_sig = sig
                                             s._cached_proto_result = res
-                                        if lvl_s in THORACOLUMBAR_CNN_LEVELS or bool(res.get('level_matched')):
+                                        if _is_regional_prototype_reliable(bank, lvl_s, res):
                                             proto_results_map[s.level] = res
                                     except Exception as ex_p:
                                         import warnings
@@ -2401,7 +2492,7 @@ class BodySession:
                     and getattr(self, '_cached_proto_result', None) is not None
                 ):
                     res_cached = self._cached_proto_result
-                    if lvl_self in THORACOLUMBAR_CNN_LEVELS or bool(res_cached.get('level_matched')):
+                    if _is_regional_prototype_reliable(bank, lvl_self, res_cached):
                         proto_result = res_cached
                 else:
                     if rois is None:
@@ -2414,7 +2505,7 @@ class BodySession:
                             if not custom_bank_supplied:
                                 self._cached_proto_sig = sig
                                 self._cached_proto_result = res_p
-                            if lvl_self in THORACOLUMBAR_CNN_LEVELS or bool(res_p.get('level_matched')):
+                            if _is_regional_prototype_reliable(bank, lvl_self, res_p):
                                 proto_result = res_p
                         except Exception:
                             pass
