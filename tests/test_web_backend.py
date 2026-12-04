@@ -1007,6 +1007,96 @@ class WebBackendTests(unittest.TestCase):
                 self.assertFalse((self.storage_dir / job_id).exists())
                 self.assertNotIn(job_id, body_editor._SPINE_CACHE)
 
+    def test_whole_spine_c4_t5_s1_body_editor_and_sync_top1(self):
+        """Verify Web backend processes C4, T5, L1, S1 with regional ai_mode and syncs T5/C4 as top1_level."""
+        from web.backend.body_editor import clear_body_session_cache
+
+        # 64 (Z) x 48 (Y) x 48 (X) synthetic spine with C4, T5, L1, S1
+        vol = np.full((64, 48, 48), -50.0, dtype=np.float32)
+        lbl = np.zeros((64, 48, 48), dtype=np.uint8)
+        for lvl_name, z0, z1 in [('S1', 4, 12), ('L1', 18, 28), ('T5', 34, 43), ('C4', 49, 57)]:
+            vol[z0:z1, 14:28, 16:32] = 360.0
+            vol[z0 + 1:z1 - 1, 16:26, 18:30] = 220.0
+            vol[z0 + 2:z1 - 2, 31:38, 21:27] = 340.0
+            lbl[z0:z1, 14:28, 16:32] = LEVELS.index(lvl_name) + 1
+            lbl[z0 + 2:z1 - 2, 28:38, 20:28] = LEVELS.index(lvl_name) + 1
+
+        ct_img = sitk.GetImageFromArray(vol)
+        ct_img.SetSpacing((1.0, 1.0, 1.5))
+        ct_img.SetOrigin((0.0, 0.0, 0.0))
+        ct_path = self.root / 'whole_spine_ct.nii.gz'
+        sitk.WriteImage(ct_img, str(ct_path))
+
+        mask_img = sitk.GetImageFromArray(lbl)
+        mask_img.CopyInformation(ct_img)
+        mask_path = self.root / 'whole_spine_mask.nii.gz'
+        sitk.WriteImage(mask_img, str(mask_path))
+
+        self.samples_file.write_text(
+            json.dumps([
+                {
+                    'sample_id': 'whole-spine-sample',
+                    'title': 'Ca mẫu toàn cột sống C4-T5-L1-S1',
+                    'description': 'Test Whole Spine',
+                    'ct_path': str(ct_path),
+                    'mask_path': str(mask_path),
+                    'tags': ['C4-S1'],
+                }
+            ]),
+            encoding='utf-8',
+        )
+
+        clear_body_session_cache()
+        self.addCleanup(clear_body_session_cache)
+
+        app = create_app(self._make_settings())
+        with patch('web.backend.main.get_aospine_inference_engine', return_value=None), \
+             patch('web.backend.main.get_aospine_prototype_bank', return_value=None):
+            with TestClient(app) as client:
+                run_r = client.post('/api/samples/whole-spine-sample/run')
+                self.assertEqual(run_r.status_code, 200, run_r.text)
+                job_id = run_r.json()['job_id']
+                state = self._wait_job_terminal(client, job_id, timeout=30.0)
+                self.assertEqual(state['status'], 'completed', state)
+
+                diag = client.get(f'/api/jobs/{job_id}/result').json()
+                ranked_levels = {v['level']: v for v in diag['ranked_vertebrae']}
+                self.assertEqual(set(ranked_levels.keys()), {'C4', 'T5', 'L1', 'S1'})
+                self.assertEqual(ranked_levels['C4']['ai_mode'], 'regional_2pillar')
+                self.assertEqual(ranked_levels['T5']['ai_mode'], 'regional_2pillar')
+                self.assertEqual(ranked_levels['L1']['ai_mode'], 'full_3pillar')
+                self.assertEqual(ranked_levels['S1']['ai_mode'], 'anatomical_reference')
+
+                sess_t5 = client.get(f'/api/jobs/{job_id}/vertebrae/T5/session')
+                self.assertEqual(sess_t5.status_code, 200, sess_t5.text)
+                avail = {a['level']: a for a in sess_t5.json()['available_levels']}
+                self.assertTrue(avail['C4']['is_target_aospine'])
+                self.assertEqual(avail['C4']['ai_mode'], 'regional_2pillar')
+                self.assertTrue(avail['T5']['is_target_aospine'])
+                self.assertTrue(avail['L1']['is_target_aospine'])
+                self.assertEqual(avail['L1']['ai_mode'], 'full_3pillar')
+                self.assertFalse(avail['S1']['is_target_aospine'])
+                self.assertEqual(avail['S1']['ai_mode'], 'anatomical_reference')
+
+                # Wedge anterior/middle landmarks within T5's actual plane bounds -> T5 (A1) beats normal L1 as top1_level
+                orig_lm = sess_t5.json()['landmarks']
+                wedged_lm = [
+                    [orig_lm[0][0], orig_lm[1][1] + 0.45 * (orig_lm[0][1] - orig_lm[1][1])],
+                    orig_lm[1],
+                    [orig_lm[2][0], orig_lm[3][1] + 0.65 * (orig_lm[2][1] - orig_lm[3][1])],
+                    orig_lm[3],
+                    orig_lm[4],
+                    orig_lm[5],
+                ]
+                rec_r = client.post(
+                    f'/api/jobs/{job_id}/vertebrae/T5/recompute',
+                    json={'landmarks': wedged_lm, 'reviewed': True},
+                )
+                self.assertEqual(rec_r.status_code, 200, rec_r.text)
+
+                synced_diag = client.get(f'/api/jobs/{job_id}/result').json()
+                self.assertEqual(synced_diag['top1_level'], 'T5')
+
 
 if __name__ == '__main__':
     unittest.main()

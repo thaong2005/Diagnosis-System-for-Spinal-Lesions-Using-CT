@@ -881,7 +881,7 @@ def run_diagnosis_job(
 
         ranked = diag_res.get('ranked_vertebrae') or []
         if not ranked:
-            raise ValueError('Không trích xuất được đốt sống hợp lệ trong vùng T10–L5.')
+            raise ValueError('Không trích xuất được đốt sống hợp lệ trong ảnh CT.')
 
         top1 = ranked[0]
         top2_levels = [str(v['level']) for v in ranked[:2]]

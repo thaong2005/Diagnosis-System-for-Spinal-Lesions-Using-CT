@@ -15,13 +15,42 @@ import SimpleITK as sitk
 from spinal_ct.body_region import BodyPlane, binary_mask, sample_plane, spacing_xy
 from spinal_ct.blob_analysis import analyze_blob, normalize_region
 from spinal_ct.area_monte_carlo import estimate_area, validate_sampling
-from spinal_ct.localization import LEVELS, AOSPINE_TARGET_LEVELS
+from spinal_ct.localization import (
+    LEVELS,
+    AOSPINE_TARGET_LEVELS,
+    THORACOLUMBAR_CNN_LEVELS,
+    AOSPINE_CLASSIFIABLE_LEVELS,
+    ANATOMICAL_REFERENCE_LEVELS,
+    get_spine_region,
+    get_region_biomech_config,
+)
 from spinal_ct.review import ct_fingerprint
 from spinal_ct.aospine_rules import evaluate_aospine_decision_tree, rank_and_classify_spine
 from spinal_ct.aospine_fusion import fuse_and_classify_spine
 
 LANDMARK_NAMES = ('anterior_superior', 'anterior_inferior', 'middle_superior',
                   'middle_inferior', 'posterior_superior', 'posterior_inferior')
+
+MIN_REGIONAL_PROTOTYPE_NORMAL_COUNT = 25
+
+
+def _is_regional_prototype_reliable(bank: Any, level: str, proto_res: dict[str, Any] | None) -> bool:
+    """Allow C3-T9 prototype predictions only when matched to a level with sufficient normal samples."""
+    if not proto_res:
+        return False
+    lvl_u = str(level).upper()
+    if lvl_u in THORACOLUMBAR_CNN_LEVELS:
+        return True
+    if not bool(proto_res.get('level_matched')):
+        return False
+    normals_map = getattr(bank, 'normal_prototypes_by_level', None)
+    if isinstance(normals_map, dict):
+        entry = normals_map.get(lvl_u)
+        if not isinstance(entry, dict):
+            return False
+        n_cnt = int(entry.get('count', entry.get('n_samples', 0)) or 0)
+        return n_cnt >= MIN_REGIONAL_PROTOTYPE_NORMAL_COUNT
+    return True
 
 
 @dataclass(frozen=True)
@@ -127,7 +156,8 @@ def extract_posterior_arch_mask(full_vert_mask_2d: np.ndarray, cut_col: int | No
 
 
 def find_spinous_process_tip(posterior_arch_mask: np.ndarray,
-                             spacing_mm: tuple[float, float]) -> dict:
+                             spacing_mm: tuple[float, float],
+                             level: str | None = None) -> dict:
     """Find the spinous process tip (max col, min row) and segmentation quality.
 
     In the 2D LPS Sagittal coordinate convention:
@@ -190,8 +220,9 @@ def find_spinous_process_tip(posterior_arch_mask: np.ndarray,
     else:
         continuity = float(np.max(counts) / np.sum(counts))
 
-    # Quality metric: product of continuity and size sufficiency (typical arch >= 80 mm^2)
-    size_factor = float(np.clip(area_mm2 / 80.0, 0.0, 1.0))
+    # Quality metric: product of continuity and regional size sufficiency
+    arch_ref = get_region_biomech_config(level)['arch_area_ref_mm2'] if level else 80.0
+    size_factor = float(np.clip(area_mm2 / max(arch_ref, 1.0), 0.0, 1.0))
     q_seg = float(np.clip(continuity * size_factor, 0.0, 1.0))
 
     return dict(
@@ -527,24 +558,31 @@ def _mask_touches_ct_boundary(valid_mask: np.ndarray | None, region_mask: np.nda
 
 
 def is_vertebra_fov_truncated(session_or_data) -> bool:
-    """Check if vertebra is truncated at the CT field of view boundary (< 8 mm height or < 200 mm2 area)."""
+    """Check if vertebra is truncated at the CT field of view boundary using regional thresholds."""
     if hasattr(session_or_data, 'landmarks') and getattr(session_or_data, 'landmarks', None) is not None:
         lm = session_or_data.landmarks
         mask = getattr(session_or_data, 'mask', None)
         hint = getattr(session_or_data, 'hint', None)
         valid = getattr(session_or_data, 'valid', None)
         plane = getattr(session_or_data, 'plane', None)
+        level_name = getattr(session_or_data, 'level', None)
+        cfg = get_region_biomech_config(str(level_name)) if level_name else None
+        min_area = cfg['fov_min_area_mm2'] if cfg else 200.0
+        min_h = cfg['fov_min_height_mm'] if cfg else 8.0
+        combo_h = cfg['fov_combo_height_mm'] if cfg else 12.0
+        combo_area = cfg['fov_combo_area_mm2'] if cfg else 250.0
 
         if valid is not None:
-            reg_mask = mask if (mask is not None and np.any(mask)) else hint
-            if not _mask_touches_ct_boundary(valid, reg_mask):
+            touches_m = _mask_touches_ct_boundary(valid, mask) if (mask is not None and np.any(mask)) else False
+            touches_h = _mask_touches_ct_boundary(valid, hint) if (hint is not None and np.any(hint)) else False
+            if not (touches_m or touches_h):
                 return False
 
         area_mm2 = 999.0
         if mask is not None and mask.any() and plane is not None:
             sx, sy = getattr(plane, 'spacing_xy_mm', (1.0, 1.0))
             area_mm2 = float(np.sum(mask)) * sx * sy
-            if 0.0 < area_mm2 < 200.0:
+            if 0.0 < area_mm2 < min_area:
                 return True
 
         if len(lm) == 6 and plane is not None:
@@ -553,9 +591,16 @@ def is_vertebra_fov_truncated(session_or_data) -> bool:
             hm = h.get('middle_mm', 0.0)
             hp = h.get('posterior_mm', 0.0)
             max_h = max(ha, hm, hp)
-            if (0.0 < max_h < 8.0) or (0.0 < max_h < 12.0 and area_mm2 < 250.0):
+            if (0.0 < max_h < min_h) or (0.0 < max_h < combo_h and area_mm2 < combo_area):
                 return True
     elif isinstance(session_or_data, dict):
+        level_name = session_or_data.get('level')
+        cfg = get_region_biomech_config(str(level_name)) if level_name else None
+        min_area = cfg['fov_min_area_mm2'] if cfg else 200.0
+        min_h = cfg['fov_min_height_mm'] if cfg else 8.0
+        combo_h = cfg['fov_combo_height_mm'] if cfg else 12.0
+        combo_area = cfg['fov_combo_area_mm2'] if cfg else 250.0
+
         touches = session_or_data.get('touches_ct_boundary')
         if touches is None and 'valid_mask' in session_or_data:
             valid_d = session_or_data.get('valid_mask')
@@ -575,9 +620,9 @@ def is_vertebra_fov_truncated(session_or_data) -> bool:
         hp = h.get('posterior_mm', 0.0)
         max_h = max(ha, hm, hp)
         area = session_or_data.get('area_mm2', 999.0)
-        if 0.0 < area < 200.0:
+        if 0.0 < area < min_area:
             return True
-        if (0.0 < max_h < 8.0) or (0.0 < max_h < 12.0 and area < 250.0):
+        if (0.0 < max_h < min_h) or (0.0 < max_h < combo_h and area < combo_area):
             return True
     return False
 
@@ -703,9 +748,13 @@ def measure_posterior_wall_retropulsion(
         curr_pi = curr_vert_landmarks.get('posterior_inferior')
         curr_as = curr_vert_landmarks.get('anterior_superior')
         curr_ai = curr_vert_landmarks.get('anterior_inferior')
+        curr_ms = curr_vert_landmarks.get('middle_superior')
+        curr_mi = curr_vert_landmarks.get('middle_inferior')
     elif isinstance(curr_vert_landmarks, (list, tuple)) and len(curr_vert_landmarks) >= 6:
         curr_as = curr_vert_landmarks[0]
         curr_ai = curr_vert_landmarks[1]
+        curr_ms = curr_vert_landmarks[2]
+        curr_mi = curr_vert_landmarks[3]
         curr_ps = curr_vert_landmarks[4]
         curr_pi = curr_vert_landmarks[5]
     else:
@@ -713,6 +762,16 @@ def measure_posterior_wall_retropulsion(
 
     if curr_ps is None or curr_pi is None:
         raise ValueError('Current vertebra must have valid posterior_superior and posterior_inferior landmarks.')
+
+    ha_hp_curr = 1.0
+    hm_hp_curr = 1.0
+    if all(pt is not None and len(pt) >= 2 for pt in (curr_as, curr_ai, curr_ms, curr_mi, curr_ps, curr_pi)):
+        hp_curr = float(np.hypot(float(curr_ps[0]) - float(curr_pi[0]), float(curr_ps[1]) - float(curr_pi[1])))
+        if hp_curr > 1e-4:
+            ha_curr = float(np.hypot(float(curr_as[0]) - float(curr_ai[0]), float(curr_as[1]) - float(curr_ai[1])))
+            hm_curr = float(np.hypot(float(curr_ms[0]) - float(curr_mi[0]), float(curr_ms[1]) - float(curr_mi[1])))
+            ha_hp_curr = ha_curr / hp_curr
+            hm_hp_curr = hm_curr / hp_curr
 
     if upper_vert_pi is not None and lower_vert_ps is not None:
         p_ref_lower = [float(lower_vert_ps[0]), float(lower_vert_ps[1])]
@@ -875,7 +934,10 @@ def measure_posterior_wall_retropulsion(
         r_span = max(1, r_end - r_start)
         para_r_start = max(r_start, int(np.floor(r_start + 0.25 * r_span)))
         para_r_end = min(r_end, int(np.ceil(r_start + 0.55 * r_span)) + 1)
-        para_cap = max(float(delta_mid), float(dp_mask) if dp_mask is not None else 0.0)
+        if min(ha_hp_curr, hm_hp_curr) < 0.82:
+            para_cap = None
+        else:
+            para_cap = max(float(delta_mid), float(dp_mask) if dp_mask is not None else 0.0)
 
     for p_arr in para_slices:
         p_max, p_pt = _scan_slice_rows(p_arr, para_r_start, para_r_end, record_mask=False, cap_delta=para_cap)
@@ -1055,18 +1117,83 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
                     if contiguous:
                         parsed[idx]['is_fov_truncated'] = False
 
+    # Boundary-touching endpoint sliver & severely fragmented thoracic body check:
+    # if a boundary-touching vertebra has < 60% area or < 65% height vs its valid adjacent neighbor,
+    # it is clipped at the top/bottom FOV limit and must not distort its neighbor or steal Top-1.
+    for idx in range(n):
+        if parsed[idx].get('is_fov_truncated'):
+            continue
+        raw_i = parsed[idx]['raw']
+        lvl_c = str(raw_i.get('level', '') or '')
+        if lvl_c.upper() in ANATOMICAL_REFERENCE_LEVELS:
+            continue
+        sup_idx = idx + sup_offset
+        inf_idx = idx + inf_offset
+        adj = None
+        if 0 <= sup_idx < n and not parsed[sup_idx].get('is_fov_truncated') and str(parsed[sup_idx]['raw'].get('level', '')).upper() not in ANATOMICAL_REFERENCE_LEVELS:
+            adj = parsed[sup_idx]
+        elif 0 <= inf_idx < n and not parsed[inf_idx].get('is_fov_truncated') and str(parsed[inf_idx]['raw'].get('level', '')).upper() not in ANATOMICAL_REFERENCE_LEVELS:
+            adj = parsed[inf_idx]
+        if adj is None:
+            continue
+        curr_area = raw_i.get('area_mm2')
+        adj_area = adj['raw'].get('area_mm2')
+        curr_h = parsed[idx]['heights']
+        adj_h = adj['heights']
+        curr_max_h = max(curr_h.get('anterior_mm', 0.0), curr_h.get('middle_mm', 0.0), curr_h.get('posterior_mm', 0.0))
+        adj_max_h = max(adj_h.get('anterior_mm', 0.0), adj_h.get('middle_mm', 0.0), adj_h.get('posterior_mm', 0.0))
+        touches_b = bool(raw_i.get('touches_ct_boundary', False))
+        if touches_b:
+            if (curr_area is not None and adj_area is not None and adj_area > 0 and curr_area < 0.60 * adj_area) or (
+                adj_max_h > 0 and curr_max_h < 0.65 * adj_max_h
+            ):
+                parsed[idx]['is_fov_truncated'] = True
+                continue
+        if (
+            lvl_c
+            and get_spine_region(lvl_c) == 'upper_mid_thoracic'
+            and curr_area is not None
+            and 0.0 < float(curr_area) < 120.0
+            and adj_area is not None
+            and float(adj_area) >= 300.0
+        ):
+            parsed[idx]['is_fov_truncated'] = True
+
+    def _is_ref_level(lvl_val: Any) -> bool:
+        return str(lvl_val or '').upper() in ANATOMICAL_REFERENCE_LEVELS
+
     def _get_neighbor(idx: int, offset: int) -> dict | None:
         target = idx + offset
         if not (0 <= target < n):
             return None
         lvl_curr = parsed[idx]['raw'].get('level')
         lvl_target = parsed[target]['raw'].get('level')
+        if _is_ref_level(lvl_curr) or _is_ref_level(lvl_target):
+            return None
         if lvl_curr in LEVELS and lvl_target in LEVELS:
             if abs(LEVELS.index(lvl_curr) - LEVELS.index(lvl_target)) != 1:
                 return None
         if parsed[target].get('is_fov_truncated'):
             return None
         return parsed[target]
+
+    valid_h_totals = [
+        float(p['h_total'])
+        for p in parsed
+        if not p.get('is_fov_truncated') and not _is_ref_level(p['raw'].get('level')) and float(p['h_total']) > 0
+    ]
+    median_h_total = float(np.median(valid_h_totals)) if valid_h_totals else 0.0
+
+    def _is_alignment_neighbor_reliable(neigh: dict | None) -> bool:
+        if neigh is None:
+            return False
+        if float(neigh['raw'].get('q_seg', 1.0)) < 0.40:
+            return False
+        if median_h_total > 0 and float(neigh['h_total']) < 0.35 * median_h_total:
+            return False
+        if float(neigh['heights'].get('anterior_posterior_ratio', 1.0)) > 1.8:
+            return False
+        return True
 
     has_any_lps = any(p.get('spinous_tip_lps') is not None or p.get('landmarks_lps') is not None for p in parsed)
 
@@ -1183,21 +1310,45 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
         # In B2 distraction, posterior disc and ligament complex are torn and widened (d_post > 1.35 * d_ant AND d_post > 7.0mm)
         is_posterior_disc_intact = (d_post <= 1.35 * max(d_ant, 1.0) or d_post <= 6.5)
 
+        def _internal_wedge_angle(
+            v_item: dict,
+            as_pt: np.ndarray,
+            ps_pt: np.ndarray,
+            ai_pt: np.ndarray,
+            pi_pt: np.ndarray,
+        ) -> float:
+            if float(v_item['heights'].get('anterior_posterior_ratio', 1.0)) >= 0.85:
+                return 0.0
+            v_top = ps_pt - as_pt
+            v_bot = pi_pt - ai_pt
+            n_top = float(np.linalg.norm(v_top))
+            n_bot = float(np.linalg.norm(v_bot))
+            if n_top <= 1e-4 or n_bot <= 1e-4:
+                return 0.0
+            cos_w = float(np.clip(np.dot(v_top, v_bot) / (n_top * n_bot), -1.0, 1.0))
+            return float(np.arccos(cos_w))
+
         delta_ang = 0.0
-        if is_posterior_disc_intact and delta_th > 0.0:
-            delta_ang = l_arm * np.sin(delta_th)
+        if is_posterior_disc_intact:
+            wedge_sup = _internal_wedge_angle(v_sup, as_sup, ps_sup, ai_sup, pi_sup)
+            wedge_inf = _internal_wedge_angle(v_inf, as_inf, ps_inf, ai_inf, pi_inf)
+            delta_th += min(0.5 * max(wedge_sup, wedge_inf), float(np.deg2rad(12.0)))
+            if delta_th > 0.0:
+                delta_ang = l_arm * np.sin(delta_th)
 
         d_sp_eff = max(d_sp - delta_ang, d_b * 0.70)
         norm_g = d_sp_eff / max(d_b, 15.0)
         return d_sp, norm_g
 
-    # Step 1: Compute pairwise adjacent interspinous distances to establish baseline
+    # Step 1: Compute pairwise adjacent interspinous distances (regional + global baseline)
     pair_gaps: list[float] = []
+    pair_gaps_by_region: dict[str, list[float]] = {}
     for i in range(n):
-        if parsed[i].get('is_fov_truncated') or parsed[i]['raw'].get('level') == 'S1':
+        lvl_i = str(parsed[i]['raw'].get('level', '') or '')
+        if parsed[i].get('is_fov_truncated') or _is_ref_level(lvl_i):
             continue
         inf_neigh = _get_neighbor(i, inf_offset)
-        if inf_neigh and not inf_neigh.get('is_fov_truncated') and inf_neigh['raw'].get('level') != 'S1':
+        if inf_neigh and not inf_neigh.get('is_fov_truncated') and not _is_ref_level(inf_neigh['raw'].get('level')):
             if not _is_spinous_pair_reliable(parsed[i], inf_neigh):
                 continue
             q_curr = parsed[i]['raw'].get('q_seg', 1.0)
@@ -1206,21 +1357,36 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
                 d_sp, norm_g = _calc_kinematic_gap(parsed[i], inf_neigh)
                 if d_sp > 0 and norm_g > 0:
                     pair_gaps.append(norm_g)
+                    lvl_inf = str(inf_neigh['raw'].get('level', '') or '')
+                    if lvl_i and lvl_inf:
+                        reg_i = get_spine_region(lvl_i)
+                        reg_inf = get_spine_region(lvl_inf)
+                        if reg_i == reg_inf:
+                            pair_gaps_by_region.setdefault(reg_i, []).append(norm_g)
 
     if baseline_isp_mm is not None and baseline_isp_mm > 0:
-        ref_isp = float(baseline_isp_mm)
-    elif len(pair_gaps) >= 3:
-        ref_isp = float(np.median(pair_gaps))
-    elif len(pair_gaps) > 0:
-        ref_isp = float(np.min(pair_gaps))
+        global_ref_isp = float(baseline_isp_mm)
+        ref_isp_by_region: dict[str, float] = {}
     else:
-        ref_isp = 1.0
+        if len(pair_gaps) >= 3:
+            global_ref_isp = float(np.median(pair_gaps))
+        elif len(pair_gaps) > 0:
+            global_ref_isp = float(np.min(pair_gaps))
+        else:
+            global_ref_isp = 1.0
+        ref_isp_by_region = {}
+        for reg_name, reg_gaps in pair_gaps_by_region.items():
+            if len(reg_gaps) >= 3:
+                ref_isp_by_region[reg_name] = float(np.median(reg_gaps))
+            elif len(reg_gaps) == 2:
+                ref_isp_by_region[reg_name] = float(np.min(reg_gaps))
+            # Regions with < 2 valid adjacent pairs automatically fall back to global_ref_isp
 
     # Step 2: Helper for disc metrics between superior and inferior vertebra
     def _calc_disc(v_sup: dict, v_inf: dict) -> tuple[float, float]:
         lvl_u = v_sup['raw'].get('level')
         lvl_l = v_inf['raw'].get('level')
-        if lvl_u == 'S1' or lvl_l == 'S1':
+        if _is_ref_level(lvl_u) or _is_ref_level(lvl_l):
             return 0.0, 1.0
 
         if v_sup.get('landmarks_lps') and v_inf.get('landmarks_lps'):
@@ -1259,7 +1425,7 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
     def _calc_step_off(v_sup: dict, v_inf: dict) -> float:
         lvl_u = v_sup['raw'].get('level')
         lvl_l = v_inf['raw'].get('level')
-        if lvl_u == 'S1' or lvl_l == 'S1':
+        if _is_ref_level(lvl_u) or _is_ref_level(lvl_l):
             return 0.0
 
         if v_sup.get('landmarks_lps') and v_inf.get('landmarks_lps'):
@@ -1317,10 +1483,10 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
 
         return float(min(step_ep, step_axis))
 
-    # Global coronal X(Z) slope across >= 3 valid non-S1 LPS vertebrae to remove patient tilt on endpoints
+    # Global coronal X(Z) slope across >= 3 valid non-reference LPS vertebrae to remove patient tilt on endpoints
     lps_centers_zx: list[tuple[float, float]] = []
     for item in parsed:
-        if item.get('is_fov_truncated') or item['raw'].get('level') == 'S1':
+        if item.get('is_fov_truncated') or _is_ref_level(item['raw'].get('level')):
             continue
         if item.get('landmarks_lps'):
             c_item = np.mean(item['landmarks_lps'], axis=0)
@@ -1340,6 +1506,8 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
     results: list[dict] = []
     for i, curr in enumerate(parsed):
         c_i = curr['centroid_xy']
+        lvl_curr = str(curr['raw'].get('level', '') or '')
+        cfg_curr = get_region_biomech_config(lvl_curr) if lvl_curr else get_region_biomech_config('L1')
         if curr.get('is_fov_truncated'):
             out = dict(curr['raw'])
             out.update({
@@ -1357,15 +1525,19 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
                 'lower_endplate_deformity_mm': 0.0,
                 'heights': curr['heights'],
                 'centroid_xy': [round(c_i[0], 2), round(c_i[1], 2)],
+                'ai_mode': cfg_curr['ai_mode'],
+                'spine_region': cfg_curr['region'],
             })
             results.append(out)
             continue
 
-        if curr['raw'].get('level') == 'S1':
+        if _is_ref_level(lvl_curr):
+            lvl_up = lvl_curr.upper()
+            ref_cls = 'S1 (Tham chiếu)' if lvl_up == 'S1' else f'{lvl_up} (Cổ trên · Tham chiếu)'
             out = dict(curr['raw'])
             out.update({
                 'is_indeterminate': False,
-                'predicted_class': 'S1 (Tham chiếu)',
+                'predicted_class': ref_cls,
                 'lesion_severity_score': 0.0,
                 'delta_posterior_mm': 0.0,
                 'isp_ratio': 1.0,
@@ -1377,6 +1549,8 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
                 'lower_endplate_deformity_mm': 0.0,
                 'heights': curr['heights'],
                 'centroid_xy': [round(c_i[0], 2), round(c_i[1], 2)],
+                'ai_mode': 'anatomical_reference',
+                'spine_region': get_spine_region(lvl_up),
             })
             results.append(out)
             continue
@@ -1384,22 +1558,26 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
         v_sup = _get_neighbor(i, sup_offset)
         v_inf = _get_neighbor(i, inf_offset)
 
-        # a) Interspinous distance ratio (isp_ratio)
+        # a) Interspinous distance ratio (isp_ratio), using regional ref_isp when available
         p_curr = _get_tip_pt(curr)
         q_curr = curr['raw'].get('q_seg', 1.0)
         adj_ratios: list[float] = []
-        lvl_curr = str(curr['raw'].get('level', ''))
-        if p_curr is not None and q_curr >= 0.50 and not curr.get('is_fov_truncated') and lvl_curr != 'S1':
-            if v_sup and v_sup['raw'].get('q_seg', 1.0) >= 0.50 and v_sup['raw'].get('level') != 'S1':
+        ref_isp_curr = (
+            global_ref_isp
+            if (baseline_isp_mm is not None and baseline_isp_mm > 0)
+            else ref_isp_by_region.get(cfg_curr['region'], global_ref_isp)
+        )
+        if p_curr is not None and q_curr >= 0.50 and not curr.get('is_fov_truncated') and not _is_ref_level(lvl_curr):
+            if v_sup and v_sup['raw'].get('q_seg', 1.0) >= 0.50 and not _is_ref_level(v_sup['raw'].get('level')):
                 if _is_spinous_pair_reliable(curr, v_sup):
                     _, norm_g = _calc_kinematic_gap(curr, v_sup)
-                    if ref_isp > 1e-3:
-                        adj_ratios.append(norm_g / ref_isp)
-            if v_inf and v_inf['raw'].get('q_seg', 1.0) >= 0.50 and v_inf['raw'].get('level') != 'S1':
+                    if ref_isp_curr > 1e-3:
+                        adj_ratios.append(norm_g / ref_isp_curr)
+            if v_inf and v_inf['raw'].get('q_seg', 1.0) >= 0.50 and not _is_ref_level(v_inf['raw'].get('level')):
                 if _is_spinous_pair_reliable(curr, v_inf):
                     _, norm_g = _calc_kinematic_gap(curr, v_inf)
-                    if ref_isp > 1e-3:
-                        adj_ratios.append(norm_g / ref_isp)
+                    if ref_isp_curr > 1e-3:
+                        adj_ratios.append(norm_g / ref_isp_curr)
 
         if adj_ratios:
             isp_ratio = float(max(adj_ratios))
@@ -1422,31 +1600,38 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
         disc_open_ratio = max(disc_ratios) if disc_ratios else 1.0
 
         # c) Translation mm (Type C: step-off perpendicular to vertebral wall tangents & spinal trajectory)
+        v_sup_align = v_sup if _is_alignment_neighbor_reliable(v_sup) else None
+        v_inf_align = v_inf if _is_alignment_neighbor_reliable(v_inf) else None
+
         trans_candidates: list[float] = []
-        if v_sup:
-            trans_candidates.append(_calc_step_off(v_sup, curr))
-        if v_inf:
-            trans_candidates.append(_calc_step_off(curr, v_inf))
+        if v_sup_align:
+            trans_candidates.append(_calc_step_off(v_sup_align, curr))
+        if v_inf_align:
+            trans_candidates.append(_calc_step_off(curr, v_inf_align))
 
         step_raw = max(trans_candidates) if trans_candidates else 0.0
 
-        # Curvature compensation: if enclosed by both adjacent neighbors in a sequence (excluding sacrum S1)
-        if v_sup and v_inf and v_sup['raw'].get('level') != 'S1' and v_inf['raw'].get('level') != 'S1':
-            if curr.get('landmarks_lps') and v_sup.get('landmarks_lps') and v_inf.get('landmarks_lps'):
-                c_sup = np.mean(v_sup['landmarks_lps'], axis=0)
-                c_inf = np.mean(v_inf['landmarks_lps'], axis=0)
+        # Curvature compensation: if enclosed by both adjacent neighbors in a sequence (excluding reference levels)
+        if (
+            v_sup_align and v_inf_align
+            and not _is_ref_level(v_sup_align['raw'].get('level'))
+            and not _is_ref_level(v_inf_align['raw'].get('level'))
+        ):
+            if curr.get('landmarks_lps') and v_sup_align.get('landmarks_lps') and v_inf_align.get('landmarks_lps'):
+                c_sup = np.mean(v_sup_align['landmarks_lps'], axis=0)
+                c_inf = np.mean(v_inf_align['landmarks_lps'], axis=0)
                 c_curr = np.mean(curr['landmarks_lps'], axis=0)
 
-                a_sup = 0.5 * (np.array(v_sup['landmarks_lps'][0], dtype=float) + np.array(v_sup['landmarks_lps'][1], dtype=float))
-                a_inf = 0.5 * (np.array(v_inf['landmarks_lps'][0], dtype=float) + np.array(v_inf['landmarks_lps'][1], dtype=float))
+                a_sup = 0.5 * (np.array(v_sup_align['landmarks_lps'][0], dtype=float) + np.array(v_sup_align['landmarks_lps'][1], dtype=float))
+                a_inf = 0.5 * (np.array(v_inf_align['landmarks_lps'][0], dtype=float) + np.array(v_inf_align['landmarks_lps'][1], dtype=float))
                 a_curr = 0.5 * (np.array(curr['landmarks_lps'][0], dtype=float) + np.array(curr['landmarks_lps'][1], dtype=float))
             else:
-                c_sup = np.array(v_sup['centroid_xy'], dtype=float)
-                c_inf = np.array(v_inf['centroid_xy'], dtype=float)
+                c_sup = np.array(v_sup_align['centroid_xy'], dtype=float)
+                c_inf = np.array(v_inf_align['centroid_xy'], dtype=float)
                 c_curr = np.array(curr['centroid_xy'], dtype=float)
 
-                a_sup = 0.5 * (np.array(v_sup['as_pt'], dtype=float) + np.array(v_sup['ai_pt'], dtype=float))
-                a_inf = 0.5 * (np.array(v_inf['as_pt'], dtype=float) + np.array(v_inf['ai_pt'], dtype=float))
+                a_sup = 0.5 * (np.array(v_sup_align['as_pt'], dtype=float) + np.array(v_sup_align['ai_pt'], dtype=float))
+                a_inf = 0.5 * (np.array(v_inf_align['as_pt'], dtype=float) + np.array(v_inf_align['ai_pt'], dtype=float))
                 a_curr = 0.5 * (np.array(curr['as_pt'], dtype=float) + np.array(curr['ai_pt'], dtype=float))
 
             u = c_sup - c_inf
@@ -1493,22 +1678,22 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
 
         # Global (i-1, i+1) posterior-wall continuity check for severely wedged/collapsed vertebrae (e.g. B2)
         if (
-            v_sup and v_inf
-            and v_sup['raw'].get('level') != 'S1'
-            and v_inf['raw'].get('level') != 'S1'
+            v_sup_align and v_inf_align
+            and not _is_ref_level(v_sup_align['raw'].get('level'))
+            and not _is_ref_level(v_inf_align['raw'].get('level'))
             and rel_collapse < 0.72
             and ha_val < 0.65
         ):
-            if v_sup.get('landmarks_lps') and v_inf.get('landmarks_lps'):
-                c_sup_g = np.mean(v_sup['landmarks_lps'], axis=0)[1:]
-                c_inf_g = np.mean(v_inf['landmarks_lps'], axis=0)[1:]
-                pi_sup_g = np.array(v_sup['landmarks_lps'][5], dtype=float)[1:]
-                ps_inf_g = np.array(v_inf['landmarks_lps'][4], dtype=float)[1:]
+            if v_sup_align.get('landmarks_lps') and v_inf_align.get('landmarks_lps'):
+                c_sup_g = np.mean(v_sup_align['landmarks_lps'], axis=0)[1:]
+                c_inf_g = np.mean(v_inf_align['landmarks_lps'], axis=0)[1:]
+                pi_sup_g = np.array(v_sup_align['landmarks_lps'][5], dtype=float)[1:]
+                ps_inf_g = np.array(v_inf_align['landmarks_lps'][4], dtype=float)[1:]
             else:
-                c_sup_g = np.array(v_sup['centroid_xy'], dtype=float)
-                c_inf_g = np.array(v_inf['centroid_xy'], dtype=float)
-                pi_sup_g = np.array(v_sup['pi_pt'], dtype=float)
-                ps_inf_g = np.array(v_inf['ps_pt'], dtype=float)
+                c_sup_g = np.array(v_sup_align['centroid_xy'], dtype=float)
+                c_inf_g = np.array(v_inf_align['centroid_xy'], dtype=float)
+                pi_sup_g = np.array(v_sup_align['pi_pt'], dtype=float)
+                ps_inf_g = np.array(v_inf_align['ps_pt'], dtype=float)
             u_glob = c_sup_g - c_inf_g
             len_ug = float(np.linalg.norm(u_glob))
             if len_ug > 1e-4:
@@ -1524,11 +1709,11 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
             c_curr_lps = np.mean(curr['landmarks_lps'], axis=0)
             x_curr = float(c_curr_lps[0])
             z_curr = float(c_curr_lps[2])
-            has_sup_lps = bool(v_sup and v_sup['raw'].get('level') != 'S1' and v_sup.get('landmarks_lps'))
-            has_inf_lps = bool(v_inf and v_inf['raw'].get('level') != 'S1' and v_inf.get('landmarks_lps'))
+            has_sup_lps = bool(v_sup_align and not _is_ref_level(v_sup_align['raw'].get('level')) and v_sup_align.get('landmarks_lps'))
+            has_inf_lps = bool(v_inf_align and not _is_ref_level(v_inf_align['raw'].get('level')) and v_inf_align.get('landmarks_lps'))
             if has_sup_lps and has_inf_lps:
-                c_sup_lps = np.mean(v_sup['landmarks_lps'], axis=0)
-                c_inf_lps = np.mean(v_inf['landmarks_lps'], axis=0)
+                c_sup_lps = np.mean(v_sup_align['landmarks_lps'], axis=0)
+                c_inf_lps = np.mean(v_inf_align['landmarks_lps'], axis=0)
                 dz_si = float(c_sup_lps[2] - c_inf_lps[2])
                 if abs(dz_si) > 1e-4:
                     t_z = float((z_curr - c_inf_lps[2]) / dz_si)
@@ -1540,10 +1725,10 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
                 dx_cands = []
                 if has_global_coronal_slope:
                     if has_sup_lps:
-                        c_adj = np.mean(v_sup['landmarks_lps'], axis=0)
+                        c_adj = np.mean(v_sup_align['landmarks_lps'], axis=0)
                         dx_cands.append(abs((x_curr - float(c_adj[0])) - global_dx_dz * (z_curr - float(c_adj[2]))))
                     if has_inf_lps:
-                        c_adj = np.mean(v_inf['landmarks_lps'], axis=0)
+                        c_adj = np.mean(v_inf_align['landmarks_lps'], axis=0)
                         dx_cands.append(abs((x_curr - float(c_adj[0])) - global_dx_dz * (z_curr - float(c_adj[2]))))
                 coronal_step_mm = max(dx_cands) if dx_cands else 0.0
             if coronal_step_mm >= 3.8:
@@ -1558,6 +1743,8 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
             'anterior_disc_angle_deg': round(ant_disc_angle, 2),
             'disc_opening_ratio': round(disc_open_ratio, 3),
             'translation_mm': round(translation_mm, 2),
+            'ai_mode': cfg_curr['ai_mode'],
+            'spine_region': cfg_curr['region'],
             'coronal_step_mm': round(coronal_step_mm, 2),
             'relative_collapse_ratio': round(rel_collapse, 3),
             'upper_endplate_deformity_mm': curr.get('upper_endplate_deformity_mm', 0.0),
@@ -1878,17 +2065,17 @@ class BodySession:
                     cut_col = int(np.percentile(hint_cols, 40))
             if cut_col is not None or (self.mask is not None and self.mask.any()):
                 self.posterior_arch_mask = extract_posterior_arch_mask(self.hint, cut_col, body_mask=self.mask)
-                self.spinous_tip = find_spinous_process_tip(self.posterior_arch_mask, self.plane.spacing_xy_mm)
+                self.spinous_tip = find_spinous_process_tip(self.posterior_arch_mask, self.plane.spacing_xy_mm, level=self.level)
 
     def _ensure_retropulsion(self, *, force: bool = False, upper_vert_pi: tuple[float, float] | None = None, lower_vert_ps: tuple[float, float] | None = None):
         if self.retropulsion is not None and not force:
             return
-        if len(self.landmarks) != 6:
+        if str(self.level).upper() in ANATOMICAL_REFERENCE_LEVELS or len(self.landmarks) != 6:
             self.retropulsion = {
                 'delta_posterior_mm': 0.0,
                 'canal_encroachment_ratio': 0.0,
                 'canal_line_points': [],
-                'reference_mode': 'none',
+                'reference_mode': 'anatomical_reference' if str(self.level).upper() in ANATOMICAL_REFERENCE_LEVELS else 'none',
                 'max_retropulsion_point_xy_mm': None,
                 'retropulsed_pixel_count': 0,
                 'retropulsed_bone_mask': np.zeros(self.ct.shape, bool),
@@ -1896,7 +2083,6 @@ class BodySession:
             return
         if upper_vert_pi is None or lower_vert_ps is None:
             if self.adjacent_sessions:
-                from spinal_ct.localization import LEVELS
                 if self.level in LEVELS:
                     idx = LEVELS.index(self.level)
                     sup_lvl = LEVELS[idx - 1] if idx > 0 else None
@@ -1908,30 +2094,47 @@ class BodySession:
                         sup_s = next((s for s in self.adjacent_sessions if getattr(s, 'level', None) == sup_lvl), None)
                         inf_s = next((s for s in self.adjacent_sessions if getattr(s, 'level', None) == inf_lvl), None)
                     if sup_s and getattr(sup_s, 'landmarks', None) and len(sup_s.landmarks) == 6:
-                        pt = sup_s.landmarks[5]
-                        if getattr(sup_s, 'plane', None) and getattr(self, 'plane', None):
-                            upper_vert_pi = tuple(project_point_between_planes(pt, sup_s.plane, self.plane))
-                        else:
-                            upper_vert_pi = tuple(pt)
+                        if str(getattr(sup_s, 'level', '')).upper() not in ANATOMICAL_REFERENCE_LEVELS and not is_vertebra_fov_truncated(sup_s):
+                            pt = sup_s.landmarks[5]
+                            if getattr(sup_s, 'plane', None) and getattr(self, 'plane', None):
+                                upper_vert_pi = tuple(project_point_between_planes(pt, sup_s.plane, self.plane))
+                            else:
+                                upper_vert_pi = tuple(pt)
                     if inf_s and getattr(inf_s, 'landmarks', None) and len(inf_s.landmarks) == 6:
-                        pt = inf_s.landmarks[4]
-                        if getattr(inf_s, 'plane', None) and getattr(self, 'plane', None):
-                            lower_vert_ps = tuple(project_point_between_planes(pt, inf_s.plane, self.plane))
-                        else:
-                            lower_vert_ps = tuple(pt)
+                        if str(getattr(inf_s, 'level', '')).upper() not in ('C1', 'C2') and not is_vertebra_fov_truncated(inf_s):
+                            pt = inf_s.landmarks[4]
+                            if getattr(inf_s, 'plane', None) and getattr(self, 'plane', None):
+                                lower_vert_ps = tuple(project_point_between_planes(pt, inf_s.plane, self.plane))
+                            else:
+                                lower_vert_ps = tuple(pt)
+        cfg_retro = get_region_biomech_config(self.level)
         self.retropulsion = measure_posterior_wall_retropulsion(
             self.ct, self.plane.spacing_xy_mm, self.landmarks,
             upper_vert_pi=upper_vert_pi, lower_vert_ps=lower_vert_ps,
             exclude_mask=self.posterior_arch_mask,
             body_mask=self.mask,
             parasagittal_slices=self.parasagittal_slices,
+            canal_depth_mm=cfg_retro['canal_depth_mm'],
         )
         if len(self.landmarks) == 6:
             h = measure_heights(self.landmarks, self.plane)
             ha_hp = float(h.get('anterior_posterior_ratio', 1.0))
             hm_hp = float(h.get('middle_posterior_ratio', 1.0))
             up_d, lo_d = compute_endplate_deformities(self.landmarks, body_mask=self.mask, spacing_mm=self.plane.spacing_xy_mm)
-            is_intact_body = (ha_hp >= 0.80 and hm_hp >= 0.80 and up_d < 2.0 and lo_d < 2.0)
+            ep_noise_thresh_retro = 2.0
+            if cfg_retro['ai_mode'] == 'regional_2pillar' and min(ha_hp, hm_hp) >= 0.84:
+                ep_noise_thresh_retro = 3.2
+            is_intact_body = (
+                ha_hp >= 0.80 and hm_hp >= 0.80
+                and up_d < ep_noise_thresh_retro and lo_d < ep_noise_thresh_retro
+            )
+            # Cervicothoracic (C3-T9) posterior-corner rib-head/kyphotic beveling makes Hp short (hm_hp >= 1.25)
+            # without central burst crush, producing phantom posterior-wall convexity behind PS/PI.
+            is_regional_bevel_artifact = (
+                cfg_retro['ai_mode'] == 'regional_2pillar'
+                and ha_hp >= 0.75
+                and hm_hp >= 1.25
+            )
             # L4-L5 lumbosacral hinge protection: prevent beveled L5-S1 inferior edge from false PW boost
             is_intact_lumbar_hinge = (
                 self.level in ('L4', 'L5')
@@ -1940,11 +2143,11 @@ class BodySession:
                 and up_d < 2.5
                 and lo_d < 2.5
             )
-            if is_intact_body or is_intact_lumbar_hinge:
+            if is_intact_body or is_regional_bevel_artifact or is_intact_lumbar_hinge:
                 if self.retropulsion:
                     self.retropulsion['delta_posterior_mm'] = 0.0
                     self.retropulsion['canal_encroachment_ratio'] = 0.0
-        if self.level == 'S1' or is_vertebra_fov_truncated(self):
+        if str(self.level).upper() in ANATOMICAL_REFERENCE_LEVELS or is_vertebra_fov_truncated(self):
             if self.retropulsion:
                 self.retropulsion['delta_posterior_mm'] = 0.0
                 self.retropulsion['canal_encroachment_ratio'] = 0.0
@@ -2069,12 +2272,20 @@ class BodySession:
                     pw_delta = s.retropulsion.get('delta_posterior_mm', 0.0) if s.retropulsion else 0.0
                     sp_pt = s.spinous_tip.get('tip_xy_mm') if s.spinous_tip else None
                     q_val = s.spinous_tip.get('q_seg', 1.0) if s.spinous_tip else 1.0
+                    if s.valid is not None and s.posterior_arch_mask is not None and _mask_touches_ct_boundary(s.valid, s.posterior_arch_mask):
+                        q_val = 0.0
                     plane = getattr(s, 'plane', None)
                     sp_lps = plane.point_lps(sp_pt) if (plane is not None and sp_pt is not None and hasattr(plane, 'point_lps')) else None
                     lm_lps = [plane.point_lps(pt) for pt in s.landmarks] if (plane is not None and s.landmarks and hasattr(plane, 'point_lps')) else None
                     up_d, lo_d = compute_endplate_deformities(s.landmarks, body_mask=s.mask, spacing_mm=s.plane.spacing_xy_mm)
-                    reg_m = s.mask if (s.mask is not None and s.mask.any()) else s.hint
-                    touches_b = _mask_touches_ct_boundary(s.valid, reg_m)
+                    touches_m = _mask_touches_ct_boundary(s.valid, s.mask) if (s.mask is not None and s.mask.any()) else False
+                    touches_h = _mask_touches_ct_boundary(s.valid, s.hint) if (s.hint is not None and s.hint.any()) else False
+                    touches_b = bool(touches_m or touches_h)
+                    area_mm2_val = (
+                        float(np.sum(s.mask)) * s.plane.spacing_xy_mm[0] * s.plane.spacing_xy_mm[1]
+                        if (s.mask is not None and s.mask.any() and s.plane is not None)
+                        else 999.0
+                    )
                     is_trunc = is_vertebra_fov_truncated(s)
                     v_metrics_list.append({
                         'level': s.level,
@@ -2086,6 +2297,7 @@ class BodySession:
                         'q_seg': q_val,
                         'delta_posterior_mm': pw_delta,
                         'heights': h,
+                        'area_mm2': area_mm2_val,
                         'upper_endplate_deformity_mm': up_d,
                         'lower_endplate_deformity_mm': lo_d,
                         'touches_ct_boundary': touches_b,
@@ -2114,7 +2326,7 @@ class BodySession:
                     body_rois = []
                     arch_rois = []
                     for s in session_list:
-                        if isinstance(s, BodySession) and s.mask is not None and s.mask.any() and s.level in AOSPINE_TARGET_LEVELS:
+                        if isinstance(s, BodySession) and s.mask is not None and s.mask.any() and str(s.level).upper() in THORACOLUMBAR_CNN_LEVELS:
                             sig = s._signature()
                             if (
                                 not custom_engine_supplied
@@ -2142,21 +2354,24 @@ class BodySession:
 
                 dl_concept_probs_list = [dl_probs_map.get(m['level']) for m in inter_metrics] if dl_probs_map else None
 
-                # Batch Prototype bank inference across spine session (T10-L5 only)
+                # Batch Prototype bank inference across C3-L5 (level_matched gate for C3-T9)
                 proto_results_map: dict[str, dict[str, Any]] = {}
                 custom_bank_supplied = (prototype_bank is not None)
                 bank = prototype_bank if custom_bank_supplied else get_aospine_prototype_bank()
                 if bank is not None:
                     from spinal_ct.prototype_bank import extract_roi_prototype_features
                     for s in session_list:
-                        if isinstance(s, BodySession) and s.mask is not None and s.mask.any() and s.level in AOSPINE_TARGET_LEVELS:
+                        lvl_s = str(s.level).upper()
+                        if isinstance(s, BodySession) and s.mask is not None and s.mask.any() and lvl_s in AOSPINE_CLASSIFIABLE_LEVELS:
                             sig = s._signature()
                             if (
                                 not custom_bank_supplied
                                 and getattr(s, '_cached_proto_sig', None) == sig
                                 and getattr(s, '_cached_proto_result', None) is not None
                             ):
-                                proto_results_map[s.level] = s._cached_proto_result
+                                res_cached = s._cached_proto_result
+                                if _is_regional_prototype_reliable(bank, lvl_s, res_cached):
+                                    proto_results_map[s.level] = res_cached
                             else:
                                 rois = s.extract_dualstream_rois()
                                 if rois is not None:
@@ -2166,7 +2381,8 @@ class BodySession:
                                         if not custom_bank_supplied:
                                             s._cached_proto_sig = sig
                                             s._cached_proto_result = res
-                                        proto_results_map[s.level] = res
+                                        if _is_regional_prototype_reliable(bank, lvl_s, res):
+                                            proto_results_map[s.level] = res
                                     except Exception as ex_p:
                                         import warnings
                                         warnings.warn(f"Prototype inference failed for {s.level}: {ex_p}")
@@ -2188,9 +2404,8 @@ class BodySession:
                             eval_copy['rank'] = r_idx
                             eval_copy['total_ranked'] = tot
                             eval_copy['patient_summary'] = ranked_result['patient_summary']
-                            if lvl not in AOSPINE_TARGET_LEVELS and lvl != 'S1' and not getattr(s, 'doctor_confirmed_class', None):
-                                eval_copy['is_out_of_aospine_scope'] = True
-                                eval_copy['lesion_severity_score'] = 0.0
+                            eval_copy.setdefault('ai_mode', get_region_biomech_config(lvl)['ai_mode'])
+                            eval_copy.setdefault('spine_region', get_spine_region(lvl))
                             s.aospine = eval_copy
                             if self.level == lvl:
                                 self.aospine = eval_copy
@@ -2200,16 +2415,14 @@ class BodySession:
                     self.aospine['rank'] = 1
                     self.aospine['total_ranked'] = tot
                     self.aospine['patient_summary'] = ranked_result['patient_summary']
-                    if self.level not in AOSPINE_TARGET_LEVELS and self.level != 'S1' and not getattr(self, 'doctor_confirmed_class', None):
-                        self.aospine['is_out_of_aospine_scope'] = True
-                        self.aospine['lesion_severity_score'] = 0.0
+                    self.aospine.setdefault('ai_mode', get_region_biomech_config(self.level)['ai_mode'])
+                    self.aospine.setdefault('spine_region', get_spine_region(self.level))
             else:
                 self.aospine = evaluate_aospine_decision_tree({'level': self.level})
                 self.aospine['rank'] = 1
                 self.aospine['total_ranked'] = 1
-                if self.level not in AOSPINE_TARGET_LEVELS and self.level != 'S1' and not getattr(self, 'doctor_confirmed_class', None):
-                    self.aospine['is_out_of_aospine_scope'] = True
-                    self.aospine['lesion_severity_score'] = 0.0
+                self.aospine.setdefault('ai_mode', get_region_biomech_config(self.level)['ai_mode'])
+                self.aospine.setdefault('spine_region', get_spine_region(self.level))
         else:
             h = measure_heights(self.landmarks, self.plane)
             pw_delta = self.retropulsion.get('delta_posterior_mm', 0.0) if self.retropulsion else 0.0
@@ -2245,7 +2458,8 @@ class BodySession:
                 engine = get_aospine_inference_engine()
 
             rois = None
-            if self.mask is not None and self.mask.any() and self.level in AOSPINE_TARGET_LEVELS:
+            lvl_self = str(self.level).upper()
+            if self.mask is not None and self.mask.any() and lvl_self in THORACOLUMBAR_CNN_LEVELS:
                 sig = self._signature()
                 if engine is not None:
                     if (
@@ -2270,14 +2484,16 @@ class BodySession:
             proto_result = None
             custom_bank_supplied = (prototype_bank is not None)
             bank = prototype_bank if custom_bank_supplied else get_aospine_prototype_bank()
-            if bank is not None and self.mask is not None and self.mask.any() and self.level in AOSPINE_TARGET_LEVELS:
+            if bank is not None and self.mask is not None and self.mask.any() and lvl_self in AOSPINE_CLASSIFIABLE_LEVELS:
                 sig = self._signature()
                 if (
                     not custom_bank_supplied
                     and getattr(self, '_cached_proto_sig', None) == sig
                     and getattr(self, '_cached_proto_result', None) is not None
                 ):
-                    proto_result = self._cached_proto_result
+                    res_cached = self._cached_proto_result
+                    if _is_regional_prototype_reliable(bank, lvl_self, res_cached):
+                        proto_result = res_cached
                 else:
                     if rois is None:
                         rois = self.extract_dualstream_rois()
@@ -2285,10 +2501,12 @@ class BodySession:
                         try:
                             from spinal_ct.prototype_bank import extract_roi_prototype_features
                             feats = extract_roi_prototype_features(rois[0], rois[1])
-                            proto_result = bank.predict(feats, level=self.level)
+                            res_p = bank.predict(feats, level=self.level)
                             if not custom_bank_supplied:
                                 self._cached_proto_sig = sig
-                                self._cached_proto_result = proto_result
+                                self._cached_proto_result = res_p
+                            if _is_regional_prototype_reliable(bank, lvl_self, res_p):
+                                proto_result = res_p
                         except Exception:
                             pass
 
@@ -2302,9 +2520,8 @@ class BodySession:
                 prototype_results_list=proto_result_list,
             )
             eval_res = ranked_result['ranked_vertebrae'][0]
-            if self.level not in AOSPINE_TARGET_LEVELS and self.level != 'S1' and not getattr(self, 'doctor_confirmed_class', None):
-                eval_res['is_out_of_aospine_scope'] = True
-                eval_res['lesion_severity_score'] = 0.0
+            eval_res.setdefault('ai_mode', get_region_biomech_config(self.level)['ai_mode'])
+            eval_res.setdefault('spine_region', get_spine_region(self.level))
             eval_res['rank'] = 1
             eval_res['total_ranked'] = 1
             eval_res['patient_summary'] = ranked_result['patient_summary']
@@ -2332,10 +2549,10 @@ class BodySession:
         self.auto_provenance = dict(method='auto_v1', params=params.to_dict())
         if 'posterior_arch_mask' in res and res['posterior_arch_mask'] is not None and res['posterior_arch_mask'].any():
             self.posterior_arch_mask = res['posterior_arch_mask']
-            self.spinous_tip = find_spinous_process_tip(self.posterior_arch_mask, self.plane.spacing_xy_mm)
+            self.spinous_tip = find_spinous_process_tip(self.posterior_arch_mask, self.plane.spacing_xy_mm, level=self.level)
         elif self.hint is not None and self.hint.any():
             self.posterior_arch_mask = extract_posterior_arch_mask(self.hint, cut_col, body_mask=mask)
-            self.spinous_tip = find_spinous_process_tip(self.posterior_arch_mask, self.plane.spacing_xy_mm)
+            self.spinous_tip = find_spinous_process_tip(self.posterior_arch_mask, self.plane.spacing_xy_mm, level=self.level)
         self._ensure_retropulsion(force=True)
         if recompute_classification:
             self.recompute_aospine_classification(
@@ -2593,7 +2810,7 @@ def load_session(folder, source, *, fingerprint=None):
 
 @dataclass
 class SpineSession:
-    """Manages multi-vertebra spine sessions (T10-L5) with AO Spine ranking and triage."""
+    """Manages multi-vertebra spine sessions (C1-S1) with AO Spine ranking and triage."""
     patient_id: str
     sessions: dict[str, BodySession] = field(default_factory=dict)
     ranked_vertebrae: list[dict] = field(default_factory=list)
@@ -2629,26 +2846,27 @@ class SpineSession:
             if s.aospine:
                 self.ranked_vertebrae.append(s.aospine)
 
-        has_target_levels = any(
-            s.level in AOSPINE_TARGET_LEVELS for s in sorted_sessions
-        )
-
         def _spine_rank_sort_key(ev: dict):
             cls = ev.get('predicted_class', '')
+            lvl = str(ev.get('level', '')).upper()
             is_excluded = (
-                cls in ('Ngoài vùng khảo sát (Chạm biên CT)', 'S1 (Tham chiếu)', 'Chưa đặt đủ 6 mốc')
+                cls in (
+                    'Ngoài vùng khảo sát (Chạm biên CT)',
+                    'S1 (Tham chiếu)',
+                    'C1 (Cổ trên · Tham chiếu)',
+                    'C2 (Cổ trên · Tham chiếu)',
+                    'Chưa đặt đủ 6 mốc',
+                )
+                or lvl in ANATOMICAL_REFERENCE_LEVELS
                 or ev.get('is_fov_truncated', False)
                 or ev.get('is_indeterminate', False)
-                or ev.get('is_out_of_aospine_scope', False)
+                or ev.get('ai_mode') == 'anatomical_reference'
             )
-            is_outside = (ev.get('level') not in AOSPINE_TARGET_LEVELS) if has_target_levels else False
-            lvl = ev.get('level', '')
             lvl_idx = LEVELS.index(lvl) if lvl in LEVELS else 999
             p_abn_tie = 1.0 - float(ev.get('class_probabilities', {}).get('Normal', 1.0))
             p_anom_tie = float(ev.get('concept_probs', {}).get('p_anomaly', 0.0))
             return (
                 1 if is_excluded else 0,
-                1 if is_outside else 0,
                 -ev.get('lesion_severity_score', 0.0),
                 -round(p_abn_tie, 4),
                 -round(p_anom_tie, 4),
@@ -2662,7 +2880,7 @@ class SpineSession:
                 self.sessions[v['level']].aospine['rank'] = rank_idx
 
         self.patient_summary = (first_session.aospine or {}).get('patient_summary', {})
-        if self.ranked_vertebrae and has_target_levels:
+        if self.ranked_vertebrae:
             top1_ranked = self.ranked_vertebrae[0]
             if top1_ranked.get('patient_summary'):
                 self.patient_summary = top1_ranked['patient_summary']

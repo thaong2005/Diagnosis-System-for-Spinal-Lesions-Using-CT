@@ -17,7 +17,13 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.widgets import PolygonSelector
 
-from spinal_ct.localization import LEVELS, AOSPINE_TARGET_LEVELS
+from spinal_ct.localization import (
+    LEVELS,
+    AOSPINE_TARGET_LEVELS,
+    AOSPINE_CLASSIFIABLE_LEVELS,
+    ANATOMICAL_REFERENCE_LEVELS,
+    get_region_biomech_config,
+)
 from spinal_ct.body_region import propose_plane, sample_plane, polygon_mask, plane_parameters
 from spinal_ct.blob_detection import detect_blobs
 from spinal_ct.morphometry import BodySession, load_session, save_session, LANDMARK_NAMES
@@ -682,7 +688,13 @@ class BodyReviewDialog(QDialog):
 
     def _rebuild_plane(self):
         try:
-            from spinal_ct.localization import LEVELS, AOSPINE_TARGET_LEVELS
+            from spinal_ct.localization import (
+    LEVELS,
+    AOSPINE_TARGET_LEVELS,
+    AOSPINE_CLASSIFIABLE_LEVELS,
+    ANATOMICAL_REFERENCE_LEVELS,
+    get_region_biomech_config,
+)
             label_id = LEVELS.index(self.level)+1
             plane = propose_plane(self.source, self.labels, label_id, offset_mm=self.offset.value(),
                                   yaw_deg=self.yaw.value(), tilt_deg=self.tilt.value())
@@ -972,12 +984,12 @@ class BodyReviewDialog(QDialog):
                 sess = self.level_cache[lvl].get('session')
 
             cls_desc = 'Bình thường'
-            is_outside = (lvl not in AOSPINE_TARGET_LEVELS and lvl != 'S1')
+            is_ref_level = (str(lvl).upper() in ANATOMICAL_REFERENCE_LEVELS)
             has_ov = bool(sess and getattr(sess, 'doctor_confirmed_class', None))
-            if is_outside and not has_ov:
+            if is_ref_level and not has_ov:
                 severity_icon = '⚪ '
                 badge_color = '#7f8c8d'
-                cls_desc = f'Ngoài phạm vi AI (T10–L5) · Chỉ đo hình thái'
+                cls_desc = 'Mốc tham chiếu giải phẫu (C1/C2/S1)'
                 btn.setToolTip(f"Đốt sống {lvl} · {cls_desc}")
             elif sess and sess.aospine:
                 has_lm = (sess.landmarks is not None and len(sess.landmarks) == 6)
@@ -995,7 +1007,7 @@ class BodyReviewDialog(QDialog):
                     elif eff_cls == 'A1':
                         severity_icon = '🟡 '
                         badge_color = '#ffd11a'
-                    elif eff_cls in ('Normal', 'A0', 'S1 (Tham chiếu)'):
+                    elif eff_cls in ('Normal', 'A0'):
                         severity_icon = '🟢 '
                         badge_color = '#4cd964'
                     else:
@@ -1288,7 +1300,13 @@ class BodyReviewDialog(QDialog):
         session = load_session(folder, self.source, fingerprint=self.fingerprint)
         if session.level != self.level or session.source_kind != self.source_kind:
             raise ValueError('Vùng đã lưu thuộc đốt hoặc nguồn mask khác. Hãy chọn đúng đốt và Baseline/Consensus trong demo.')
-        from spinal_ct.localization import LEVELS, AOSPINE_TARGET_LEVELS
+        from spinal_ct.localization import (
+    LEVELS,
+    AOSPINE_TARGET_LEVELS,
+    AOSPINE_CLASSIFIABLE_LEVELS,
+    ANATOMICAL_REFERENCE_LEVELS,
+    get_region_biomech_config,
+)
         _, _, session.hint = sample_plane(self.source, session.plane, self.labels, LEVELS.index(self.level)+1)
         try:
             parameters = plane_parameters(self.source, self.labels, LEVELS.index(self.level)+1, session.plane)
@@ -1402,18 +1420,19 @@ class BodyReviewDialog(QDialog):
             return
 
         eff_cls = self.session.doctor_confirmed_class or cls_name
-        is_out_of_scope = (
-            self.session.level not in AOSPINE_TARGET_LEVELS
-            and self.session.level != 'S1'
+        cfg_lvl = get_region_biomech_config(self.session.level)
+        is_trunc = eff_cls == 'Ngoài vùng khảo sát (Chạm biên CT)' or ao.get('is_fov_truncated')
+        is_ref_level = (
+            (
+                str(self.session.level).upper() in ANATOMICAL_REFERENCE_LEVELS
+                or 'THAM CHIẾU' in eff_cls.upper()
+                or ao.get('ai_mode') == 'anatomical_reference'
+            )
             and not self.session.doctor_confirmed_class
         )
-        is_trunc = eff_cls == 'Ngoài vùng khảo sát (Chạm biên CT)' or ao.get('is_fov_truncated')
-        is_s1_ref = eff_cls == 'S1 (Tham chiếu)' or self.session.level == 'S1'
         is_unmarked = eff_cls == 'Chưa đặt đủ 6 mốc' or len(getattr(self.session, 'landmarks', [])) != 6
 
-        if is_out_of_scope:
-            color = '#64748b'
-        elif is_trunc or is_s1_ref or is_unmarked:
+        if is_trunc or is_ref_level or is_unmarked:
             color = '#7f8c8d'
         elif eff_cls in ('C', 'A4', 'B1', 'B2', 'B3'):
             color = '#c0392b'
@@ -1426,24 +1445,20 @@ class BodyReviewDialog(QDialog):
 
         if self.session.doctor_confirmed_class:
             self.aospine_badge.setText(f"[BS: {self.session.doctor_confirmed_class}] · AI: {cls_name} ({conf:.1%})")
-        elif is_out_of_scope:
-            self.aospine_badge.setText("Ngoài miền AI (T10–L5) · Chỉ đo hình thái")
         elif is_trunc:
             self.aospine_badge.setText("Ngoài vùng khảo sát (Chạm biên CT)")
-        elif is_s1_ref:
-            self.aospine_badge.setText("S1 (Tham chiếu)")
+        elif is_ref_level:
+            self.aospine_badge.setText(eff_cls if 'Tham chiếu' in eff_cls else f"{self.session.level} (Tham chiếu)")
         elif is_unmarked:
             self.aospine_badge.setText("Chưa đặt đủ 6 mốc")
         else:
             self.aospine_badge.setText(f"{cls_name}{sec} · {conf:.1%}")
         self.aospine_badge.setStyleSheet(f'background:{color}; color:white; font-weight:bold; font-size:13px; border-radius:4px; padding:4px;')
         total_ranked = ao.get('total_ranked', len(self._sessions_by_level) or 1)
-        if is_out_of_scope:
-            self.aospine_rank.setText("Trạng thái: Đốt sống ngoài phạm vi AI T10–L5 (Chỉ đo hình thái học)")
-        elif is_trunc:
+        if is_trunc:
             self.aospine_rank.setText("Trạng thái: Đốt sống bị cắt cụt do chạm mép biên trường chụp")
-        elif is_s1_ref:
-            self.aospine_rank.setText("Trạng thái: Xương cùng làm mốc tham chiếu giải phẫu")
+        elif is_ref_level:
+            self.aospine_rank.setText("Trạng thái: Mốc tham chiếu giải phẫu (C1–C2 / S1)")
         elif is_unmarked:
             self.aospine_rank.setText("Trạng thái: Chưa đặt đủ 6 mốc giải phẫu")
         else:
@@ -1457,15 +1472,10 @@ class BodyReviewDialog(QDialog):
         trans = float(raw_m.get('translation_mm', c_probs.get('translation_mm', 0.0)))
         collapse = float(raw_m.get('relative_collapse_ratio', c_probs.get('relative_collapse_ratio', 1.0)))
 
-        level_str = str(self.level or '').upper()
-        if any(lvl in level_str for lvl in ('L4', 'L5')):
-            trans_thresh = 5.5
-        elif 'L3' in level_str:
-            trans_thresh = 4.5
-        else:
-            trans_thresh = 3.8
+        trans_thresh = cfg_lvl['trans_thresh_mm']
+        pw_thresh = cfg_lvl['pw_thresh_mm']
 
-        if is_trunc or is_s1_ref or is_unmarked:
+        if is_trunc or is_ref_level or is_unmarked:
             delta_pw = 0.0
             isp = 1.0
             trans = 0.0
@@ -1476,11 +1486,11 @@ class BodyReviewDialog(QDialog):
             if trans < trans_thresh:
                 trans = 0.0
 
-        if delta_pw > 2.0:
-            self.lbl_delta_pw.setText(f"🔴 {delta_pw:.1f} mm (Cảnh báo lồi > 2.0 mm)")
+        if delta_pw > pw_thresh:
+            self.lbl_delta_pw.setText(f"🔴 {delta_pw:.1f} mm (Cảnh báo lồi > {pw_thresh:.1f} mm)")
             self.lbl_delta_pw.setStyleSheet('color:#c0392b; font-weight:bold; font-size:11px;')
         else:
-            self.lbl_delta_pw.setText(f"🟢 {delta_pw:.1f} mm (Bình thường < 2.0 mm)")
+            self.lbl_delta_pw.setText(f"🟢 {delta_pw:.1f} mm (Bình thường ≤ {pw_thresh:.1f} mm)")
             self.lbl_delta_pw.setStyleSheet('color:#27ae60; font-weight:bold; font-size:11px;')
 
         if isp >= 1.45:
@@ -1551,12 +1561,12 @@ class BodyReviewDialog(QDialog):
             )
 
         # Cập nhật Trụ cột 2 (Ngân hàng mẫu) & Trụ cột 3 (CNN) & Guards
-        if is_out_of_scope:
-            self.lbl_proto.setText("— (Ngoài miền AI T10–L5)")
+        if is_ref_level:
+            self.lbl_proto.setText("— (Mốc tham chiếu giải phẫu C1/C2/S1)")
             self.lbl_proto.setStyleSheet('color:#7f8c8d; font-style:italic; font-size:11px;')
-            self.lbl_dl.setText("— (Ngoài miền AI T10–L5)")
+            self.lbl_dl.setText("— (Mốc tham chiếu giải phẫu C1/C2/S1)")
             self.lbl_dl.setStyleSheet('color:#7f8c8d; font-style:italic; font-size:11px;')
-            self.lbl_guards.setText("— (Không áp dụng guard ngoài miền T10–L5)")
+            self.lbl_guards.setText("— (Không áp dụng guard cho mốc tham chiếu)")
             self.lbl_guards.setStyleSheet('color:#7f8c8d; font-style:italic; font-size:11px;')
         else:
             fusion_diag = ao.get('fusion_diagnostics') or {}
@@ -1573,7 +1583,7 @@ class BodyReviewDialog(QDialog):
                     self.lbl_proto.setText(f"🟢 Bình thường {p_anom_float*100:.1f}% (so {p_ref})")
                     self.lbl_proto.setStyleSheet('color:#27ae60; font-weight:bold; font-size:11px;')
             else:
-                self.lbl_proto.setText("— (Ngân hàng mẫu chạy Fallback)")
+                self.lbl_proto.setText("— (Chưa khớp mẫu vùng)" if cfg_lvl['ai_mode'] == 'regional_2pillar' else "— (Ngân hàng mẫu chạy Fallback)")
                 self.lbl_proto.setStyleSheet('color:#7f8c8d; font-style:italic; font-size:11px;')
 
             dl_probs = fusion_diag.get('raw_p_dl') or fusion_diag.get('dl_probs') or {}
@@ -1583,6 +1593,9 @@ class BodyReviewDialog(QDialog):
                     f"P_tb={dl_probs.get('p_post_tb', 0.0):.2f} · P_trans={dl_probs.get('p_trans', 0.0):.2f}"
                 )
                 self.lbl_dl.setStyleSheet('color:#2c3e50; font-size:11px;')
+            elif cfg_lvl['ai_mode'] == 'regional_2pillar':
+                self.lbl_dl.setText("— (Chế độ 2 Trụ cột vùng cổ–ngực; CNN chỉ áp dụng T10–L5)")
+                self.lbl_dl.setStyleSheet('color:#7f8c8d; font-style:italic; font-size:11px;')
             else:
                 self.lbl_dl.setText("— (Chạy Fallback: Chưa nạp checkpoint CNN)")
                 self.lbl_dl.setStyleSheet('color:#7f8c8d; font-style:italic; font-size:11px;')
@@ -1605,12 +1618,7 @@ class BodyReviewDialog(QDialog):
         else:
             self.aospine_warning.hide()
 
-        if is_out_of_scope:
-            self.aospine_rationale.setText(
-                f"{self.level} - Đốt sống ngoài phạm vi AI T10–L5. Hệ thống chỉ hỗ trợ đo đạc hình thái học và thể tích."
-            )
-        else:
-            self.aospine_rationale.setText(ao.get('clinical_rationale_vi', ''))
+        self.aospine_rationale.setText(ao.get('clinical_rationale_vi', ''))
         self._refresh_metric_label_heights()
 
     def _refresh_metric_label_heights(self):

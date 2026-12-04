@@ -12,7 +12,7 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Circle, Ellipse, Polygon
 
 from spinal_ct.blob_analysis import analyze_blob, normalize_region
-from spinal_ct.localization import LEVELS, AOSPINE_TARGET_LEVELS
+from spinal_ct.localization import LEVELS, AOSPINE_TARGET_LEVELS, ANATOMICAL_REFERENCE_LEVELS
 from spinal_ct.overlays import _boundary_anchor, _label_positions
 
 
@@ -35,6 +35,12 @@ def get_aospine_severity_color_and_label(
         return '#4cd964', level_name
 
     cls_name = str(info.get('predicted_class') or info.get('class') or info.get('aospine_class') or 'Normal').strip()
+    if (
+        cls_name in ('S1 (Tham chiếu)', 'C1 (Cổ trên · Tham chiếu)', 'C2 (Cổ trên · Tham chiếu)', 'Ngoài vùng khảo sát (Chạm biên CT)', 'Chưa đặt đủ 6 mốc')
+        or info.get('ai_mode') == 'anatomical_reference'
+        or 'THAM CHIẾU' in cls_name.upper()
+    ):
+        return '#94a3b8', level_name
 
     # Calculate collapse percentage
     collapse_pct = None
@@ -398,14 +404,13 @@ def draw_body(
 
     has_landmarks = (session.landmarks is not None and len(session.landmarks) == 6)
     has_override = bool(getattr(session, 'doctor_confirmed_class', None))
-    is_out_of_scope = (
-        session.level not in AOSPINE_TARGET_LEVELS
-        and session.level != 'S1'
+    is_ref_level = (
+        str(session.level).upper() in ANATOMICAL_REFERENCE_LEVELS
         and not has_override
     )
 
-    if is_out_of_scope:
-        title_text = f"{session.level} · Đo hình thái (Ngoài T10–L5)"
+    if is_ref_level:
+        title_text = f"{session.level} · Tham chiếu giải phẫu"
     elif show_aospine and session.aospine and (has_landmarks or has_override):
         ao_cls = getattr(session, 'doctor_confirmed_class', None) or session.aospine.get('predicted_class', '')
         ao_conf = session.aospine.get('confidence', 0.0)

@@ -326,38 +326,66 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
         self.assertEqual(len(res['ranked_vertebrae']), 8)
 
     def test_out_of_domain_level_skips_ai_and_triage_prefers_t10_l5(self):
-        """Verify that C1-T9 vertebrae skip Prototype Bank & CNN and do not usurp Triage Top-1."""
+        """Verify whole-spine C3-T9 runs regional_2pillar (Rules + level_matched Proto, NO CNN OOD) and ranks lesion Top-1."""
         s_t5 = make_dummy_production_session('T5', fracture_type='burst')
-        s_t12 = make_dummy_production_session('T12', fracture_type='burst')
+        s_t12 = make_dummy_production_session('T12', fracture_type='normal')
+        s_c1 = make_dummy_production_session('C1', fracture_type='normal')
 
-        spine = SpineSession(patient_id='PT_OOD_TEST')
+        mock_engine = MagicMock()
+        mock_engine.predict_batch.side_effect = lambda body_rois, arch_rois: (
+            [{'p_fracture': 0.05, 'p_pw': 0.05, 'p_ep2': 0.05, 'p_post_tb': 0.05, 'p_ant_tb': 0.05, 'p_trans': 0.05}
+             for _ in body_rois],
+            [],
+        )
+        mock_bank = MagicMock()
+        mock_bank.predict.side_effect = lambda feats, level=None: {
+            'level': level,
+            'level_matched': (level == 'T5'),
+            'is_anomaly': (level == 'T5'),
+            'p_anomaly': 0.88 if level == 'T5' else 0.10,
+            'predicted_class': 'A3' if level == 'T5' else 'Normal',
+            'reference_level': level or 'L1',
+            'class_probabilities': {'A3': 0.78, 'Normal': 0.12} if level == 'T5' else {'Normal': 0.90},
+        }
+
+        spine = SpineSession(patient_id='PT_WHOLE_SPINE')
+        spine.add_session(s_c1)
         spine.add_session(s_t5)
         spine.add_session(s_t12)
 
-        res = spine.recompute_aospine_classification()
+        res = spine.recompute_aospine_classification(
+            inference_engine=mock_engine,
+            prototype_bank=mock_bank,
+        )
 
-        # T5 is out of domain (T10-L5)
-        self.assertTrue(s_t5.aospine.get('is_out_of_aospine_scope'))
-        self.assertEqual(s_t5.aospine.get('lesion_severity_score'), 0.0)
-        self.assertIsNone(getattr(s_t5, '_cached_proto_sig', None))
-        self.assertIsNone(getattr(s_t5, '_cached_dl_sig', None))
+        # C1 is anatomical reference -> excluded from AO Spine ranking (severity = 0, ranked last)
+        self.assertEqual(s_c1.aospine.get('ai_mode'), 'anatomical_reference')
+        self.assertEqual(s_c1.aospine.get('predicted_class'), 'C1 (Cổ trên · Tham chiếu)')
+        self.assertEqual(s_c1.aospine.get('lesion_severity_score'), 0.0)
+        self.assertEqual(spine.ranked_vertebrae[-1]['level'], 'C1')
 
-        # T12 is in domain and should be Top-1 in triage
-        self.assertFalse(s_t12.aospine.get('is_out_of_aospine_scope', False))
-        self.assertEqual(spine.patient_summary['primary_lesion_level'], 'T12')
-        self.assertEqual(spine.ranked_vertebrae[0]['level'], 'T12')
-        self.assertEqual(spine.ranked_vertebrae[-1]['level'], 'T5')
+        # T5 (C3-T9) uses regional_2pillar: Rules + level-matched Prototype Bank, NO CNN call (batch only saw T12)
+        self.assertFalse(s_t5.aospine.get('is_out_of_aospine_scope', False))
+        self.assertEqual(s_t5.aospine.get('ai_mode'), 'regional_2pillar')
+        self.assertEqual(s_t5.aospine['fusion_diagnostics'].get('raw_p_dl'), {})
+        self.assertEqual(s_t5.aospine['fusion_diagnostics']['prototype_result'].get('reference_level'), 'T5')
+        self.assertEqual(mock_engine.predict_batch.call_count, 1)
+        self.assertEqual(len(mock_engine.predict_batch.call_args[0][0]), 1)
+
+        # T5 burst vs T12 normal -> T5 ranks Top-1
+        self.assertEqual(spine.patient_summary['primary_lesion_level'], 'T5')
+        self.assertEqual(res['ranked_vertebrae'][0]['level'], 'T5')
 
     def test_render_body_title_compact(self):
-        """Verify that draw_body produces concise titles without Matplotlib canvas edge clipping."""
+        """Verify draw_body produces concise AO titles across C3-L5 and anatomical reference title for S1/C1."""
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
         from spinal_ct.morphometry_render import draw_body
 
-        fig, (ax1, ax2) = plt.subplots(1, 2)
+        fig, (ax1, ax2, ax3) = plt.subplots(1, 3)
         try:
-            # 1. In-domain vertebra
+            # 1. Thoracolumbar level
             s_l1 = make_dummy_production_session('L1', fracture_type='normal')
             s_l1.recompute_aospine_classification()
             draw_body(ax1, s_l1)
@@ -366,16 +394,87 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
             self.assertIn('AO:', t1)
             self.assertLessEqual(len(t1), 45)
 
-            # 2. Out-of-domain vertebra (e.g. T5)
+            # 2. Upper/mid thoracic level (now classifies AO Spine via regional_2pillar)
             s_t5 = make_dummy_production_session('T5', fracture_type='normal')
             s_t5.recompute_aospine_classification()
             draw_body(ax2, s_t5)
             t2 = ax2.get_title()
             self.assertIn('T5', t2)
-            self.assertIn('Ngoài T10–L5', t2)
+            self.assertIn('AO:', t2)
             self.assertLessEqual(len(t2), 45)
+
+            # 3. Anatomical reference level (C1)
+            s_c1 = make_dummy_production_session('C1', fracture_type='normal')
+            s_c1.recompute_aospine_classification()
+            draw_body(ax3, s_c1)
+            t3 = ax3.get_title()
+            self.assertIn('C1', t3)
+            self.assertIn('Tham chiếu giải phẫu', t3)
+            self.assertLessEqual(len(t3), 45)
         finally:
             plt.close(fig)
+
+    def test_cervical_and_upper_thoracic_regional_thresholds_and_cnn_ood_guard(self):
+        """Verify C3-C7 & T1-T9 regional biomechanical thresholds and strict OOD CNN block."""
+        from spinal_ct.aospine_fusion import fuse_vertebra_concept_probabilities
+        from spinal_ct.aospine_rules import evaluate_aospine_decision_tree
+
+        # 1. C4 translation 3.9mm with vertebral body trauma (not is_body_intact) >= cervical 3.8mm -> Type C;
+        # L4 intact body with translation 4.0mm < lumbar threshold -> Normal
+        c4_metrics = {
+            'level': 'C4',
+            'q_seg': 0.85,
+            'delta_posterior_mm': 0.0,
+            'isp_ratio': 1.0,
+            'translation_mm': 3.9,
+            'relative_collapse_ratio': 0.82,
+            'ha_hp_ratio': 0.78,
+            'hm_hp_ratio': 0.90,
+            'upper_endplate_deformity_mm': 0.5,
+            'lower_endplate_deformity_mm': 0.5,
+        }
+        l4_metrics = {
+            'level': 'L4',
+            'q_seg': 0.85,
+            'delta_posterior_mm': 0.0,
+            'isp_ratio': 1.0,
+            'translation_mm': 4.0,
+            'relative_collapse_ratio': 0.95,
+            'ha_hp_ratio': 0.95,
+            'hm_hp_ratio': 0.95,
+            'upper_endplate_deformity_mm': 0.5,
+            'lower_endplate_deformity_mm': 0.5,
+        }
+
+        # Even if bogus OOD CNN probs are passed for C4, fusion must ignore them
+        c4_probs, c4_diag = fuse_vertebra_concept_probabilities(
+            c4_metrics,
+            dl_probs={'p_fracture': 0.01, 'p_pw': 0.99, 'p_post_tb': 0.99, 'p_ant_tb': 0.01, 'p_trans': 0.01, 'p_ep2': 0.01},
+        )
+        self.assertEqual(c4_diag['ai_mode'], 'regional_2pillar')
+        self.assertEqual(c4_diag['raw_p_dl'], {})
+        c4_eval = evaluate_aospine_decision_tree(c4_metrics, fused_concept_probs=c4_probs)
+        self.assertEqual(c4_eval['predicted_class'], 'C')
+
+        l4_probs, _ = fuse_vertebra_concept_probabilities(l4_metrics)
+        l4_eval = evaluate_aospine_decision_tree(l4_metrics, fused_concept_probs=l4_probs)
+        self.assertEqual(l4_eval['predicted_class'], 'Normal')
+
+        # 2. C5 unmatched prototype fallback (level_matched=False) must NOT be fed into BodySession fusion
+        s_c5 = make_dummy_production_session('C5', fracture_type='normal')
+        unmatched_bank = MagicMock()
+        unmatched_bank.predict.return_value = {
+            'level': 'C5',
+            'level_matched': False,
+            'is_anomaly': True,
+            'p_anomaly': 0.99,
+            'predicted_class': 'C',
+            'reference_level': 'global_normal_prototype',
+            'class_probabilities': {'C': 0.95},
+        }
+        s_c5.recompute_aospine_classification(prototype_bank=unmatched_bank)
+        self.assertEqual(s_c5.aospine['fusion_diagnostics'].get('prototype_result'), {})
+        self.assertEqual(s_c5.aospine['predicted_class'], 'Normal')
 
     def test_body_session_source_ct_roi_parity_and_signature(self):
         """Hotfix 3.2 Task 1: source_ct gives 80x80mm full context + true Axial Ch3 without altering _signature."""
@@ -627,6 +726,58 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
             self.assertIn('pat_control', comp_txt)
             self.assertIn('pat_gamma_1972', comp_txt)
             self.assertIn('No fracture', comp_txt)
+
+    def test_phase51c_regional_prototype_min_sample_gate(self):
+        """Phase 5.1c: C3-T9 prototype predictions require normal count >= 25 (blocks C3=6, allows T8=30)."""
+        class _SparseBank:
+            def __init__(self):
+                self.normal_prototypes_by_level = {
+                    'C3': {'count': 6},
+                    'T8': {'count': 30},
+                    'T12': {'count': 60},
+                }
+
+            def predict(self, feats, level=None):
+                lvl = str(level).upper()
+                return {
+                    'level': lvl,
+                    'level_matched': True,
+                    'is_anomaly': True,
+                    'p_anomaly': 0.90,
+                    'predicted_class': 'A3',
+                    'reference_level': lvl,
+                    'class_probabilities': {'A3': 0.80, 'Normal': 0.10},
+                }
+
+        bank = _SparseBank()
+        mock_engine = MagicMock()
+        mock_engine.predict_batch.side_effect = lambda body_rois, arch_rois: (
+            [{'p_fracture': 0.05, 'p_pw': 0.05, 'p_ep2': 0.05, 'p_post_tb': 0.05, 'p_ant_tb': 0.05, 'p_trans': 0.05}
+             for _ in body_rois],
+            [],
+        )
+
+        # 1. Single-session checks (else branch)
+        s_c3_single = make_dummy_production_session('C3', fracture_type='normal')
+        s_c3_single.recompute_aospine_classification(prototype_bank=bank)
+        self.assertEqual(s_c3_single.aospine['fusion_diagnostics'].get('prototype_result'), {})
+
+        s_t8_single = make_dummy_production_session('T8', fracture_type='normal')
+        s_t8_single.recompute_aospine_classification(prototype_bank=bank)
+        self.assertEqual(s_t8_single.aospine['fusion_diagnostics'].get('prototype_result', {}).get('reference_level'), 'T8')
+
+        # 2. Multi-vertebra SpineSession check (target_sessions branch)
+        s_c3 = make_dummy_production_session('C3', fracture_type='normal')
+        s_t8 = make_dummy_production_session('T8', fracture_type='normal')
+        s_t12 = make_dummy_production_session('T12', fracture_type='normal')
+        spine = SpineSession(patient_id='PT_MIN_PROTO_COUNT')
+        spine.add_session(s_c3)
+        spine.add_session(s_t8)
+        spine.add_session(s_t12)
+        spine.recompute_aospine_classification(inference_engine=mock_engine, prototype_bank=bank)
+
+        self.assertEqual(s_c3.aospine['fusion_diagnostics'].get('prototype_result'), {})
+        self.assertEqual(s_t8.aospine['fusion_diagnostics'].get('prototype_result', {}).get('reference_level'), 'T8')
 
 
 if __name__ == '__main__':

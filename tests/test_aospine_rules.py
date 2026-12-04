@@ -448,6 +448,47 @@ class TestAOSpineRules(unittest.TestCase):
         self.assertEqual(res['ranked_vertebrae'][0]['level'], 'T12')
         self.assertEqual(res['ranked_vertebrae'][1]['level'], 'L1')
 
+    def test_phase51_rank_pairing_type_c_and_uncollapsed_penalty(self):
+        """Phase 5.1: Type C arbitration demotes pristine neighbor and uncollapsed low-anomaly scores are penalized."""
+        m_injured_c = {
+            'level': 'T12',
+            'q_seg': 0.88,
+            'ha_hp_ratio': 0.75,
+            'hm_hp_ratio': 0.78,
+            'relative_collapse_ratio': 0.72,
+            'delta_posterior_mm': 3.5,
+            'isp_ratio': 1.05,
+            'translation_mm': 5.8,
+        }
+        m_pristine_c = {
+            'level': 'L1',
+            'q_seg': 0.90,
+            'ha_hp_ratio': 0.96,
+            'hm_hp_ratio': 0.97,
+            'relative_collapse_ratio': 0.98,
+            'delta_posterior_mm': 0.2,
+            'isp_ratio': 1.02,
+            'translation_mm': 5.8,
+        }
+        # Give pristine neighbor borderline p_fracture=0.35 (fails old <0.25 check) while morphometry + p_anomaly < 0.35 show intact body
+        p_t12 = {'p_trans': 0.85, 'p_ant_tb': 0.05, 'p_post_tb': 0.10, 'p_pw': 0.75, 'p_ep2': 0.20, 'p_fracture': 0.85, 'p_split': 0.0, 'p_anomaly': 0.80}
+        p_l1 = {'p_trans': 0.75, 'p_ant_tb': 0.05, 'p_post_tb': 0.05, 'p_pw': 0.30, 'p_ep2': 0.10, 'p_fracture': 0.35, 'p_split': 0.0, 'p_anomaly': 0.18}
+
+        res = rank_and_classify_spine([m_injured_c, m_pristine_c], [p_t12, p_l1])
+        by_lvl = {v['level']: v for v in res['ranked_vertebrae']}
+        self.assertEqual(by_lvl['T12']['predicted_class'], 'C')
+        self.assertEqual(by_lvl['L1']['predicted_class'], 'Normal')
+        self.assertEqual(res['patient_summary']['primary_lesion_level'], 'T12')
+
+        # Uncollapsed low-anomaly lesion penalty (0.75x) vs collapsed vertebra with identical concepts
+        m_uncoll = dict(m_pristine_c, level='L2', translation_mm=0.2)
+        m_coll = dict(m_uncoll, level='L3', relative_collapse_ratio=0.80, ha_hp_ratio=0.78, hm_hp_ratio=0.80)
+        p_a3 = {'p_trans': 0.10, 'p_ant_tb': 0.05, 'p_post_tb': 0.10, 'p_pw': 0.75, 'p_ep2': 0.10, 'p_fracture': 0.85, 'p_split': 0.0, 'p_anomaly': 0.20}
+        res_pen = rank_and_classify_spine([m_uncoll, m_coll], [dict(p_a3), dict(p_a3)])
+        scores = {v['level']: v['lesion_severity_score'] for v in res_pen['ranked_vertebrae']}
+        self.assertGreater(scores['L3'], scores['L2'])
+        self.assertEqual(res_pen['patient_summary']['primary_lesion_level'], 'L3')
+
 
 if __name__ == '__main__':
     unittest.main()
