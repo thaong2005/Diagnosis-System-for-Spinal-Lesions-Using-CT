@@ -661,6 +661,40 @@ class TestAOSpineFusion(unittest.TestCase):
         self.assertLessEqual(top_t9_shift['concept_probs']['p_post_tb'], 0.35)
         self.assertTrue(any('Thoracic Spinous Obliquity Guard' in g for g in top_t9_shift['fusion_diagnostics']['triggered_guards']))
 
+    def test_phase52b_guard7_ant_tb_capping_and_b3_preservation(self):
+        """Phase 5.2b: Guard 7 caps s_ant_tb <= 0.35 for mild disc_deg (<25) & intact body (rel_coll >= 0.90),
+        while preserving true B3 hyperextension when disc_deg >= 25.0."""
+        proto_norm = {
+            'is_anomaly': False, 'p_anomaly': 0.21, 'predicted_class': 'Normal',
+            'class_probabilities': {'Normal': 0.79},
+        }
+        dl_low = {
+            'p_pw': 0.05, 'p_ep2': 0.03, 'p_post_tb': 0.19,
+            'p_ant_tb': 0.01, 'p_trans': 0.18, 'p_fracture': 0.11,
+        }
+        false_b3_t12 = {
+            'level': 'T12', 'q_seg': 0.90, 'relative_collapse_ratio': 1.21,
+            'ha_hp_ratio': 0.77, 'hm_hp_ratio': 0.89, 'delta_posterior_mm': 0.7,
+            'isp_ratio': 1.02, 'translation_mm': 2.5,
+            'anterior_disc_angle_deg': 18.4, 'disc_opening_ratio': 3.55,
+        }
+        res_sup = fuse_and_classify_spine(
+            [false_b3_t12], dl_concept_probs_list=[dl_low], dl_model_trained=True, prototype_results_list=[proto_norm]
+        )
+        top_sup = res_sup['ranked_vertebrae'][0]
+        self.assertLessEqual(top_sup['concept_probs']['p_ant_tb'], 0.35)
+        self.assertEqual(top_sup['predicted_class'], 'Normal')
+        self.assertTrue(any('Anterior Tension Band Floor Guard' in g for g in top_sup['fusion_diagnostics']['triggered_guards']))
+        self.assertTrue(any('Prototype Anomaly Gating' in g for g in top_sup['fusion_diagnostics']['triggered_guards']))
+
+        true_b3_t12 = dict(false_b3_t12, anterior_disc_angle_deg=26.0)
+        res_b3 = fuse_and_classify_spine(
+            [true_b3_t12], dl_concept_probs_list=[dl_low], dl_model_trained=True, prototype_results_list=[proto_norm]
+        )
+        top_b3 = res_b3['ranked_vertebrae'][0]
+        self.assertGreaterEqual(top_b3['concept_probs']['p_ant_tb'], 0.65)
+        self.assertEqual(top_b3['predicted_class'], 'B3')
+
 
 if __name__ == '__main__':
     unittest.main()

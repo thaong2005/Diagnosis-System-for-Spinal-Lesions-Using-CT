@@ -295,7 +295,7 @@ def fuse_vertebra_concept_probabilities(
     strong_visual_normal = (
         prototype_result is not None
         and (not bool(prototype_result.get('is_anomaly', False)))
-        and p_anom < 0.35
+        and p_anom < 0.40
         and bool(dl_probs_used)
         and dl_probs_used.get('p_fracture', 1.0) < 0.25
         and dl_probs_used.get('p_pw', 1.0) < 0.25
@@ -492,6 +492,8 @@ def fuse_vertebra_concept_probabilities(
             s_pw = min(s_pw, 0.20)
             s_post_tb = min(s_post_tb, 0.20)
             s_frac = min(s_frac, 0.25)
+            if disc_deg < 25.0 and rel_coll >= 0.90:
+                s_ant_tb = min(s_ant_tb, 0.35)
             triggered_guards.append(
                 f"Prototype Anomaly Gating (p_anomaly={p_anom:.3f} < 0.35: suppressed concept activations)"
             )

@@ -105,6 +105,155 @@ class TestAOSpineModel(unittest.TestCase):
             expected = ['logits_pw', 'logits_ep2', 'logits_fracture', 'logits_tb', 'logits_trans']
             self.assertEqual(output_names, expected)
 
+    def test_masked_loss_fracture_conditional_weights_and_backward_compat(self):
+        """Phase 5.2: Hard negatives on fractured cases outweigh Normal controls; defaults match 1.0 behavior."""
+        torch.manual_seed(0)
+        b_roi = torch.randn(2, 5, 128, 128)
+        a_roi = torch.randn(2, 5, 128, 128)
+        y = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        mask = torch.ones((2, 4), dtype=torch.float32)
+        is_frac = torch.tensor([1.0, 0.0], dtype=torch.float32)
+
+        net = DualStreamAOSpineNet(in_channels=5, feature_dim=128)
+        net.eval()
+        with torch.no_grad():
+            out = net(b_roi, a_roi)
+
+        loss_default = MaskedMultiConceptLoss()(out, y, mask, is_fractured=is_frac)
+        loss_explicit = MaskedMultiConceptLoss(
+            hard_negative_weight=1.0,
+            normal_concept_weight=1.0,
+        )(out, y, mask, is_fractured=is_frac)
+        self.assertAlmostEqual(float(loss_default.item()), float(loss_explicit.item()), places=6)
+
+        # Compare weighted loss and tb gradient on a false-positive tb prediction:
+        # Fractured hard negative (A3 with y_tb=0) vs Normal (is_fractured=0 with y_tb=0).
+        loss_fn_fc = MaskedMultiConceptLoss(
+            fracture_weight=0.0,
+            hard_negative_weight=3.0,
+            normal_concept_weight=0.25,
+        )
+        y_single = torch.tensor([[0.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        mask_single = torch.tensor([[0.0, 0.0, 1.0, 0.0]], dtype=torch.float32)
+
+        logits_fp_frac = {
+            'logits_pw': torch.tensor([[0.0]], requires_grad=True),
+            'logits_ep2': torch.tensor([[0.0]], requires_grad=True),
+            'logits_tb': torch.tensor([[3.0]], requires_grad=True),
+            'logits_trans': torch.tensor([[0.0]], requires_grad=True),
+            'logits_fracture': torch.tensor([[0.0]], requires_grad=True),
+        }
+        logits_fp_norm = {
+            'logits_pw': torch.tensor([[0.0]], requires_grad=True),
+            'logits_ep2': torch.tensor([[0.0]], requires_grad=True),
+            'logits_tb': torch.tensor([[3.0]], requires_grad=True),
+            'logits_trans': torch.tensor([[0.0]], requires_grad=True),
+            'logits_fracture': torch.tensor([[0.0]], requires_grad=True),
+        }
+        # Evaluate raw weighted BCE contribution using a 2-sample batch where normalization denominator is shared
+        logits_pair = {
+            'logits_pw': torch.tensor([[0.0], [0.0]], requires_grad=True),
+            'logits_ep2': torch.tensor([[0.0], [0.0]], requires_grad=True),
+            'logits_tb': torch.tensor([[3.0], [3.0]], requires_grad=True),
+            'logits_trans': torch.tensor([[0.0], [0.0]], requires_grad=True),
+            'logits_fracture': torch.tensor([[0.0], [0.0]], requires_grad=True),
+        }
+        loss_pair = loss_fn_fc(
+            logits_pair,
+            torch.zeros((2, 4), dtype=torch.float32),
+            torch.tensor([[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 0.0]], dtype=torch.float32),
+            is_fractured=torch.tensor([[1.0], [0.0]], dtype=torch.float32),
+        )
+        loss_pair.backward()
+        grad_frac = abs(float(logits_pair['logits_tb'].grad[0, 0]))
+        grad_norm = abs(float(logits_pair['logits_tb'].grad[1, 0]))
+        self.assertAlmostEqual(grad_frac / max(grad_norm, 1e-8), 3.0 / 0.25, places=4)
+        self.assertGreater(grad_frac, grad_norm * 10.0)
+
+        # Also check scalar loss is strictly higher when hard negative has FP vs Normal having FP
+        loss_only_frac = loss_fn_fc(logits_fp_frac, y_single, mask_single, is_fractured=torch.tensor([1.0]))
+        loss_only_norm = loss_fn_fc(logits_fp_norm, y_single, mask_single, is_fractured=torch.tensor([0.0]))
+        # Single-element normalization cancels constant weight; test asymmetric mixed batch:
+        mixed_a = loss_fn_fc(
+            {
+                'logits_pw': torch.zeros((2, 1)),
+                'logits_ep2': torch.zeros((2, 1)),
+                'logits_tb': torch.tensor([[3.0], [-3.0]]),
+                'logits_trans': torch.zeros((2, 1)),
+                'logits_fracture': torch.zeros((2, 1)),
+            },
+            torch.zeros((2, 4)),
+            torch.tensor([[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 0.0]]),
+            is_fractured=torch.tensor([1.0, 0.0]),
+        )
+        mixed_b = loss_fn_fc(
+            {
+                'logits_pw': torch.zeros((2, 1)),
+                'logits_ep2': torch.zeros((2, 1)),
+                'logits_tb': torch.tensor([[-3.0], [3.0]]),
+                'logits_trans': torch.zeros((2, 1)),
+                'logits_fracture': torch.zeros((2, 1)),
+            },
+            torch.zeros((2, 4)),
+            torch.tensor([[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 0.0]]),
+            is_fractured=torch.tensor([1.0, 0.0]),
+        )
+        self.assertGreater(float(mixed_a.item()), float(mixed_b.item()) * 2.0)
+        self.assertGreater(float(loss_only_frac.item()), 0.0)
+        self.assertGreater(float(loss_only_norm.item()), 0.0)
+
+    def test_dualstream_state_dict_keys_and_tb_dropout(self):
+        """Phase 5.2: tb_body_dropout adds zero state_dict keys and keeps checkpoint + ONNX compatibility."""
+        net = DualStreamAOSpineNet(in_channels=5, feature_dim=128)
+        self.assertTrue(hasattr(net, 'tb_body_dropout'))
+        self.assertAlmostEqual(float(net.tb_body_dropout.p), 0.35, places=6)
+        self.assertEqual(len(list(net.tb_body_dropout.parameters())), 0)
+
+        sd_keys = list(net.state_dict().keys())
+        self.assertFalse(any('tb_body_dropout' in k for k in sd_keys))
+        expected_prefixes = (
+            'body_encoder.', 'arch_encoder.',
+            'head_pw.', 'head_ep2.', 'head_fracture.', 'head_tb.', 'head_trans.',
+        )
+        self.assertTrue(all(k.startswith(expected_prefixes) for k in sd_keys))
+
+        # Round-trip reload and ONNX export
+        reloaded = DualStreamAOSpineNet(in_channels=5, feature_dim=128)
+        reloaded.load_state_dict(net.state_dict(), strict=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            onnx_path = Path(tmpdir) / "phase52_check.onnx"
+            export_to_onnx(reloaded.eval(), onnx_path, batch_size=2)
+            self.assertTrue(onnx_path.is_file())
+
+    def test_posterior_arch_roi_default_fov_115mm(self):
+        """Phase 5.2: extract_posterior_arch_roi_25d defaults to DEFAULT_ARCH_PHYSICAL_FOV_MM = 115.0."""
+        import inspect
+        from spinal_ct.aospine_dataset import (
+            DEFAULT_ARCH_PHYSICAL_FOV_MM,
+            DEFAULT_PHYSICAL_FOV_MM,
+            extract_posterior_arch_roi_25d,
+        )
+
+        self.assertEqual(DEFAULT_PHYSICAL_FOV_MM, 80.0)
+        self.assertEqual(DEFAULT_ARCH_PHYSICAL_FOV_MM, 115.0)
+        sig = inspect.signature(extract_posterior_arch_roi_25d)
+        self.assertEqual(sig.parameters['fov_mm'].default, 115.0)
+
+        vol = np.full((120, 140, 20), -200.0, dtype=np.float32)
+        vol[40:80, 70:110, 5:15] = 400.0
+        arch_mask = np.zeros((120, 140), dtype=bool)
+        arch_mask[40:80, 70:110] = True
+
+        roi_default = extract_posterior_arch_roi_25d(vol, arch_mask, (1.0, 1.0, 1.0), slice_x_index=10)
+        roi_115 = extract_posterior_arch_roi_25d(
+            vol, arch_mask, (1.0, 1.0, 1.0), slice_x_index=10, fov_mm=115.0
+        )
+        roi_80 = extract_posterior_arch_roi_25d(
+            vol, arch_mask, (1.0, 1.0, 1.0), slice_x_index=10, fov_mm=80.0
+        )
+        np.testing.assert_allclose(roi_default, roi_115, atol=1e-6)
+        self.assertFalse(np.allclose(roi_default, roi_80))
+
 
 if __name__ == '__main__':
     unittest.main()

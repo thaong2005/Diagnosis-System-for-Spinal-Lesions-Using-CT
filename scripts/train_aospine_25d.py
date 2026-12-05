@@ -249,8 +249,9 @@ class AOSpineDualROIDataset(Dataset):
             tx = float(torch.empty(1).uniform_(-6.4, 6.4).item())
             ty = float(torch.empty(1).uniform_(-6.4, 6.4).item())
 
-            body_t = TF.affine(body_t, angle=angle, translate=[tx, ty], scale=1.0, shear=0.0)
-            arch_t = TF.affine(arch_t, angle=angle, translate=[tx, ty], scale=1.0, shear=0.0)
+            translate = [round(tx), round(ty)]
+            body_t = TF.affine(body_t, angle=angle, translate=translate, scale=1.0, shear=[0.0, 0.0])
+            arch_t = TF.affine(arch_t, angle=angle, translate=translate, scale=1.0, shear=[0.0, 0.0])
 
             # CT intensity Gaussian noise sigma = 0.02 on CT channels (0, 1, 2)
             noise_b = torch.randn_like(body_t[:3]) * 0.02
@@ -332,6 +333,44 @@ def evaluate_epoch(
         steps += 1
 
     return total_loss / max(steps, 1)
+
+
+@torch.no_grad()
+def _compute_val_concept_separation(
+    model: DualStreamAOSpineNet,
+    loader: DataLoader,
+) -> dict[str, dict[str, float | int]]:
+    """Compute mean calibrated concept probabilities on val set grouped by Normal, A3, A4, B2/C."""
+    groups = ('Normal', 'A3', 'A4', 'B2/C')
+    buckets: dict[str, list[dict[str, float]]] = {g: [] for g in groups}
+    model.eval()
+    for batch in loader:
+        probs_list = model.predict_concept_probabilities(batch['body_roi'], batch['arch_roi'])
+        if isinstance(probs_list, dict):
+            probs_list = [probs_list]
+        for cls_name, p_dict in zip(batch['cls_name'], probs_list):
+            c_up = str(cls_name).strip().upper()
+            if c_up in ('NORMAL', 'A0', 'NONE'):
+                grp = 'Normal'
+            elif c_up == 'A3':
+                grp = 'A3'
+            elif c_up == 'A4':
+                grp = 'A4'
+            elif c_up in ('B1', 'B2', 'B3', 'C'):
+                grp = 'B2/C'
+            else:
+                continue
+            buckets[grp].append(p_dict)
+
+    keys = ('p_pw', 'p_ep2', 'p_post_tb', 'p_trans', 'p_fracture')
+    summary: dict[str, dict[str, float | int]] = {}
+    for grp in groups:
+        items = buckets[grp]
+        entry: dict[str, float | int] = {'count': len(items)}
+        for k in keys:
+            entry[k] = round(float(np.mean([it[k] for it in items])), 4) if items else 0.0
+        summary[grp] = entry
+    return summary
 
 
 def train_aospine_dualstream(
@@ -490,30 +529,43 @@ def train_aospine_dualstream(
 
     print(f"Training DualStreamAOSpineNet on Fold {fold_idx} ({len(train_records)} train, {len(val_records)} val) using {device}...")
 
-    # Multi-task loss positive class weighting for concept imbalance (calibrated sqrt in [1.0, 3.0])
+    # Multi-task loss positive class weighting:
+    # - p_fracture weighted across all train records
+    # - concept heads compute effective positive vs weighted negative mass
+    #   (normal_concept_w= 0.50, hard_neg_w= 1.5) across all train records
     n_frac_pos = sum(1 for r in train_records if r.get('is_fractured', 0) == 1 or r.get('aospine_class') != 'Normal')
     n_frac_neg = len(train_records) - n_frac_pos
     pos_weight_frac = float(np.clip(np.sqrt(n_frac_neg / max(n_frac_pos, 1)), 1.0, 3.0))
 
+    hard_neg_w = 1.5
+    normal_concept_w = 0.50
     pw_c = []
     for c_idx in range(4):
-        n_pos, n_neg = 0, 0
+        eff_pos = 0.0
+        eff_neg = 0.0
         for r in train_records:
             tgt = map_aospine_to_concepts(r.get('aospine_class', 'Normal'), morph_metrics=r)
             if tgt['concept_mask'][c_idx] == 1:
-                if tgt['y_concepts'][c_idx] == 1:
-                    n_pos += 1
+                if tgt['is_fractured'] == 0:
+                    eff_neg += normal_concept_w
+                elif tgt['y_concepts'][c_idx] == 0:
+                    eff_neg += hard_neg_w
                 else:
-                    n_neg += 1
-        w = n_neg / max(n_pos, 1)
-        pw_c.append(float(np.clip(np.sqrt(w), 1.0, 3.0)))
+                    eff_pos += 1.0
+        if eff_pos == 0.0:
+            pw_c.append(1.0)
+        else:
+            pw_c.append(float(np.clip(np.sqrt(eff_neg / max(eff_pos, 1.0)), 1.0, 3.0)))
     pos_weight_concepts = torch.tensor(pw_c, dtype=torch.float32)
+    print(f"  Concept pos_weights [pw, ep2, tb, trans]: {[round(x, 3) for x in pw_c]} (hard_neg_w={hard_neg_w}, normal_w={normal_concept_w})")
 
     model = DualStreamAOSpineNet(in_channels=5, feature_dim=128).to(device)
     criterion = MaskedMultiConceptLoss(
         fracture_weight=0.5,
         pos_weight_concepts=pos_weight_concepts,
         pos_weight_frac=pos_weight_frac,
+        hard_negative_weight=hard_neg_w,
+        normal_concept_weight=normal_concept_w,
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
@@ -545,6 +597,15 @@ def train_aospine_dualstream(
     model.eval()
     model.is_trained_checkpoint = True
 
+    concept_sep = _compute_val_concept_separation(model, val_loader)
+    print(f"  Concept Separation (Val Fold {fold_idx}):")
+    for grp, st in concept_sep.items():
+        print(
+            f"    {grp:6s} (n={int(st['count']):2d}): "
+            f"p_pw={st['p_pw']:.3f} | p_ep2={st['p_ep2']:.3f} | "
+            f"p_post_tb={st['p_post_tb']:.3f} | p_trans={st['p_trans']:.3f} | p_frac={st['p_fracture']:.3f}"
+        )
+
     # Save best PyTorch weights
     out_pt = Path(output_model_path)
     out_pt.parent.mkdir(parents=True, exist_ok=True)
@@ -569,6 +630,8 @@ def train_aospine_dualstream(
         'model_path': str(out_pt),
         'onnx_path': onnx_str,
         'epoch_losses': epoch_losses,
+        'val_concept_separation': concept_sep,
+        'pos_weight_concepts': [round(float(x), 4) for x in pos_weight_concepts.tolist()],
         'is_trained_checkpoint': True,
     }
 
@@ -630,12 +693,40 @@ def train_all_folds(
     best_net.load_checkpoint(best_model_pt)
     export_to_onnx(best_net.cpu(), best_model_onnx, batch_size=8)
 
+    # Aggregate 5-fold Concept Separation (weighted across total val samples and mean across populated folds)
+    groups = ('Normal', 'A3', 'A4', 'B2/C')
+    keys = ('p_pw', 'p_ep2', 'p_post_tb', 'p_trans', 'p_fracture')
+    mean_concept_sep: dict[str, dict[str, float | int]] = {}
+    for grp in groups:
+        fold_entries = [s.get('val_concept_separation', {}).get(grp, {}) for s in summaries]
+        non_empty = [e for e in fold_entries if int(e.get('count', 0)) > 0]
+        tot_cnt = sum(int(e.get('count', 0)) for e in non_empty)
+        agg: dict[str, float | int] = {'total_count': tot_cnt, 'folds_with_samples': len(non_empty)}
+        for k in keys:
+            agg[k] = round(float(np.mean([float(e[k]) for e in non_empty])), 4) if non_empty else 0.0
+            agg[f'{k}_weighted'] = (
+                round(float(sum(float(e[k]) * int(e['count']) for e in non_empty) / tot_cnt), 4)
+                if tot_cnt > 0
+                else 0.0
+            )
+        mean_concept_sep[grp] = agg
+
+    print("\n--- 5-Fold Mean Concept Separation (Val Set) ---")
+    for grp in groups:
+        st = mean_concept_sep[grp]
+        print(
+            f"  {grp:6s} (total={int(st['total_count']):3d}, folds={int(st['folds_with_samples'])}): "
+            f"p_pw={st['p_pw']:.3f} | p_ep2={st['p_ep2']:.3f} | "
+            f"p_post_tb={st['p_post_tb']:.3f} | p_trans={st['p_trans']:.3f} | p_frac={st['p_fracture']:.3f}"
+        )
+
     full_summary = {
         'total_folds': len(folds),
         'best_fold_idx': best_fold_idx,
         'best_overall_val_loss': best_overall_val_loss,
         'best_model_path': str(best_model_pt),
         'best_onnx_path': str(best_model_onnx),
+        'mean_val_concept_separation': mean_concept_sep,
         'fold_summaries': summaries,
     }
     summary_path = models_dir / "training_5fold_summary.json"

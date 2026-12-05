@@ -720,10 +720,13 @@ def rank_and_classify_spine(
 
         score = base_w * p_abnormal * (0.50 + 0.50 * conf) + pw_bonus + collapse_bonus + anomaly_bonus
         raw_m = ev.get('raw_metrics') or {}
+        ha_r = float(raw_m.get('ha_hp_ratio', 1.0))
+        hm_r = float(raw_m.get('hm_hp_ratio', 1.0))
         if (
             cls_name != 'B3'
             and rel_coll >= 0.92
-            and min(float(raw_m.get('ha_hp_ratio', 1.0)), float(raw_m.get('hm_hp_ratio', 1.0))) >= 0.85
+            and (0.85 <= ha_r <= 1.35)
+            and (0.85 <= hm_r <= 1.35)
             and 'p_anomaly' in ev.get('concept_probs', {})
             and p_anom < 0.35
         ):

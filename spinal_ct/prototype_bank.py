@@ -126,12 +126,19 @@ def extract_roi_prototype_features(
     else:
         f_endplate_diff = 0.0
 
-    # 6. Posterior arch features (if present)
+    # 6. Posterior arch features (crop central 80mm window from 115mm arch_roi to avoid neighbor spillover)
     if arch_roi is not None:
         arch_roi = np.asarray(arch_roi, dtype=np.float32)
-        arch_bone = arch_roi[0]
-        arch_soft = arch_roi[3]
-        arch_mask = (arch_roi[4] >= 0.50)
+        h_a, w_a = arch_roi.shape[1], arch_roi.shape[2]
+        c0_h = int(round(h_a * (1.0 - 80.0 / 115.0) / 2.0))
+        c0_w = int(round(w_a * (1.0 - 80.0 / 115.0) / 2.0))
+        if (h_a - 2 * c0_h) > 0 and (w_a - 2 * c0_w) > 0:
+            arch_center = arch_roi[:, c0_h:h_a - c0_h, c0_w:w_a - c0_w]
+        else:
+            arch_center = arch_roi
+        arch_bone = arch_center[0]
+        arch_soft = arch_center[3]
+        arch_mask = (arch_center[4] >= 0.50)
 
         f_arch_density = float(np.mean(arch_bone[arch_mask])) if arch_mask.any() else 0.4
         f_interspinous_soft = float(np.mean(arch_soft))  # Edema / distraction in soft tissue

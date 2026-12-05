@@ -489,6 +489,29 @@ class TestAOSpineRules(unittest.TestCase):
         self.assertGreater(scores['L3'], scores['L2'])
         self.assertEqual(res_pen['patient_summary']['primary_lesion_level'], 'L3')
 
+    def test_phase52b_rank_uncollapsed_penalty_excludes_severe_ha_hm_type_c(self):
+        """Phase 5.2b: T12 Type C with severe deformity (ha_hp=2.03 > 1.35) is exempt from 0.75x penalty."""
+        m_deformed_c = {
+            'level': 'T12',
+            'q_seg': 0.90,
+            'ha_hp_ratio': 2.03,
+            'hm_hp_ratio': 1.15,
+            'relative_collapse_ratio': 1.01,
+            'delta_posterior_mm': 4.2,
+            'isp_ratio': 1.00,
+            'translation_mm': 6.5,
+        }
+        m_regular_c = dict(m_deformed_c, level='L1', ha_hp_ratio=1.00, hm_hp_ratio=1.00)
+        p_c = {
+            'p_trans': 0.80, 'p_ant_tb': 0.05, 'p_post_tb': 0.10,
+            'p_pw': 0.65, 'p_ep2': 0.10, 'p_fracture': 0.85,
+            'p_split': 0.0, 'p_anomaly': 0.20,
+        }
+        res = rank_and_classify_spine([m_deformed_c, m_regular_c], [dict(p_c), dict(p_c)])
+        scores = {v['level']: v['lesion_severity_score'] for v in res['ranked_vertebrae']}
+        self.assertGreater(scores['T12'], scores['L1'])
+        self.assertEqual(res['patient_summary']['primary_lesion_level'], 'T12')
+
 
 if __name__ == '__main__':
     unittest.main()
