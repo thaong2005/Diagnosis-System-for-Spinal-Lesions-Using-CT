@@ -648,9 +648,10 @@ def run_batch_diagnosis(
         for p_dir in sorted(cat_dir.iterdir()):
             if not p_dir.is_dir():
                 continue
-            if oof:
+            if oof and splits_data is not None:
                 clean_key = strip_accents(p_dir.name).replace(' ', '').lower()
-                if clean_key not in gt_map:
+                _, in_splits, _ = resolve_oof_fold_for_patient(clean_key, splits_data)
+                if not in_splits:
                     skipped_unlabeled_oof.append(f"{cat}/{p_dir.name}")
                     continue
             patients.append((cat, p_dir))

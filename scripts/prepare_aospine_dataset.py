@@ -23,6 +23,7 @@ from spinal_ct.aospine_dataset import (
     extract_body_canal_roi_25d,
     extract_posterior_arch_roi_25d,
     DEFAULT_PHYSICAL_FOV_MM,
+    DEFAULT_ARCH_PHYSICAL_FOV_MM,
 )
 from spinal_ct.prototype_bank import (
     extract_roi_prototype_features,
@@ -32,14 +33,16 @@ from spinal_ct.morphometry import auto_segment_body, extract_posterior_arch_mask
 from spinal_ct.ct_io import load_ct
 from spinal_ct.review import same_geometry
 from scripts.evaluate_aospine_baseline import (
-    load_ground_truth,
-    normalize_level_name,
-    normalize_class_name,
     strip_accents,
     discover_patient_cases,
-    parse_levels,
 )
-from scripts.run_batch_diagnosis import select_best_series
+from scripts.run_batch_diagnosis import (
+    load_ground_truth_map,
+    _read_series_patient_identity,
+    match_ground_truth_entry,
+    parse_levels,
+    select_best_series,
+)
 
 LEVELS = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7',
           'T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12',
@@ -463,21 +466,22 @@ def extract_real_aospine_rois(
     ground_truth_file: Path | str = 'data/raw/data ngay 27.09.2026.csv',
     output_dir: Path | str = 'data/processed/aospine_rois',
     fov_mm: float = DEFAULT_PHYSICAL_FOV_MM,
+    arch_fov_mm: float = DEFAULT_ARCH_PHYSICAL_FOV_MM,
     target_size: tuple[int, int] = (128, 128),
 ) -> dict[str, Any]:
     """Extract and save standardized 2.5D Dual-ROI numpy arrays for all real patient CT vertebrae (T10-L5).
 
-    Preserves 100% of physical size and anatomical aspect ratio (isotropic 80mm x 80mm window).
+    Preserves 100% of physical size and anatomical aspect ratio (body 80mm, arch 115mm by default).
     """
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     gt_path = Path(ground_truth_file)
     if not gt_path.is_file():
-        alt_xlsx = gt_path.with_suffix('.xlsx')
-        if alt_xlsx.is_file():
-            gt_path = alt_xlsx
-    gt = load_ground_truth(gt_path)
+        alt_csv = gt_path.with_suffix('.csv')
+        if alt_csv.is_file():
+            gt_path = alt_csv
+    gt_map = load_ground_truth_map(gt_path)
 
     case_dirs = discover_patient_cases(Path(data_dir))
     out_root = Path('data/output')
@@ -488,26 +492,16 @@ def extract_real_aospine_rois(
     samples: list[dict[str, Any]] = []
     class_counts: dict[str, int] = {}
     level_counts: dict[str, int] = {}
+    matched_patients = 0
 
-    print(f"Extracting Real 2.5D Dual-ROIs (Fixed FOV {fov_mm}mm, Isotropic {fov_mm/target_size[0]:.4f}mm/px)...")
+    print(
+        f"Extracting Real 2.5D Dual-ROIs (Body FOV {fov_mm}mm, Arch FOV {arch_fov_mm}mm, "
+        f"target={target_size[0]}x{target_size[1]})..."
+    )
 
     for c_dir in case_dirs:
         pid = c_dir.name
         slug = strip_accents(pid)
-
-        # Flaw 2 Fix: Exclude patients not matching Ground Truth
-        gt_item = gt.get(pid) or gt.get(slug) or {}
-        if not gt_item:
-            print(f"Skipping {pid} ({slug}): No matching ground-truth record in {ground_truth_file}.")
-            continue
-
-        true_lvl = gt_item.get('true_level', '')
-        true_cls = gt_item.get('true_class', '')
-        if not true_lvl or not true_cls:
-            print(f"Skipping {pid} ({slug}): Ground-truth missing true_level or true_class.")
-            continue
-
-        parsed_true_levels = parse_levels(true_lvl)
 
         cand_dirs = [c_dir]
         for od in out_dirs:
@@ -519,6 +513,8 @@ def extract_real_aospine_rois(
         matched_mask_arr = None
         sp_xyz = None
         mid_x = None
+        gt_item: dict[str, Any] | None = None
+        identity_checked = False
 
         mask_files: list[Path] = []
         for cd in cand_dirs:
@@ -534,6 +530,17 @@ def extract_real_aospine_rois(
                 m_img = sitk.ReadImage(str(mf))
                 if not same_geometry(ct_img, m_img):
                     continue
+                dicom_pid, _ = _read_series_patient_identity(c_dir, ser['uid'])
+                gt_item = match_ground_truth_entry(
+                    slug,
+                    gt_map,
+                    dicom_patient_id=dicom_pid,
+                    allow_fuzzy=True,
+                )
+                identity_checked = True
+                if not gt_item:
+                    print(f"Skipping {pid} ({slug}, DICOM ID='{dicom_pid}'): No matching CSV ground truth.")
+                    break
                 ct_lps = sitk.DICOMOrient(ct_img, 'LPS')
                 m_lps = sitk.DICOMOrient(m_img, 'LPS')
                 ct_3d_arr = sitk.GetArrayFromImage(ct_lps).astype(np.float32)
@@ -544,7 +551,7 @@ def extract_real_aospine_rois(
                 continue
 
         # Fallback to precomputed ct_hu.npy only when raw DICOM/mask pair is absent
-        if ct_3d_arr is None:
+        if ct_3d_arr is None and not identity_checked:
             cand_p_dirs = [
                 pd for pd in proc_dirs
                 if pd.is_dir() and (slug in strip_accents(pd.name) or pid == pd.name)
@@ -571,10 +578,29 @@ def extract_real_aospine_rois(
                             break
                     except Exception:
                         pass
+            if ct_3d_arr is not None:
+                gt_item = match_ground_truth_entry(slug, gt_map, dicom_patient_id='', allow_fuzzy=True)
+                identity_checked = True
+
+        if identity_checked and not gt_item:
+            continue
 
         if ct_3d_arr is None or matched_mask_arr is None:
             print(f"Warning: Could not match 3D CT and 3D Mask for {pid}. Skipping.")
             continue
+
+        if not gt_item:
+            print(f"Skipping {pid} ({slug}): No matching ground-truth record in {gt_path}.")
+            continue
+
+        true_lvl = gt_item.get('true_level', '')
+        true_cls = gt_item.get('true_class', '')
+        if not true_lvl or not true_cls:
+            print(f"Skipping {pid} ({slug}): Ground-truth missing true_level or true_class.")
+            continue
+
+        matched_patients += 1
+        parsed_true_levels = gt_item.get('true_levels') or parse_levels(true_lvl)
 
         # Determine mid-sagittal X index
         if mid_x is None:
@@ -627,7 +653,7 @@ def extract_real_aospine_rois(
                     ct_3d_arr, b_m, sp_xyz, slice_x_index=mid_x_lvl, fov_mm=fov_mm, target_size=target_size
                 )
                 arch_roi = extract_posterior_arch_roi_25d(
-                    ct_3d_arr, arch_m, sp_xyz, body_mask=b_m, slice_x_index=mid_x_lvl, fov_mm=fov_mm, target_size=target_size
+                    ct_3d_arr, arch_m, sp_xyz, body_mask=b_m, slice_x_index=mid_x_lvl, fov_mm=arch_fov_mm, target_size=target_size
                 )
                 q_seg = 0.92
             except Exception as e:
@@ -670,6 +696,7 @@ def extract_real_aospine_rois(
                 'prototype_features': proto_feats,
                 'q_seg': float(round(q_seg, 2)),
                 'fov_mm': float(fov_mm),
+                'arch_fov_mm': float(arch_fov_mm),
                 'pixel_spacing_mm': [float(round(fov_mm / target_size[0], 4)), float(round(fov_mm / target_size[1], 4))],
                 'body_roi_path': body_file.as_posix(),
                 'arch_roi_path': arch_file.as_posix(),
@@ -679,8 +706,10 @@ def extract_real_aospine_rois(
             level_counts[lvl] = level_counts.get(lvl, 0) + 1
 
     manifest = {
+        'total_patients_matched': matched_patients,
         'total_samples': len(samples),
         'fov_mm': float(fov_mm),
+        'arch_fov_mm': float(arch_fov_mm),
         'target_size': list(target_size),
         'pixel_spacing_mm': [float(round(fov_mm / target_size[0], 4)), float(round(fov_mm / target_size[1], 4))],
         'class_distribution': dict(sorted(class_counts.items())),
@@ -708,8 +737,12 @@ def main() -> int:
     parser.add_argument('--output-rois', type=str, default='data/processed/aospine_rois', help="Directory to save extracted ROIs.")
     parser.add_argument('--data-dir', type=str, default='data/raw', help="Root CT raw directory.")
     parser.add_argument('--ground-truth', type=str, default='data/raw/data ngay 27.09.2026.csv', help="Ground truth file.")
-    parser.add_argument('--fov-mm', type=float, default=DEFAULT_PHYSICAL_FOV_MM, help="Physical FOV in mm.")
+    parser.add_argument('--fov-mm', type=float, default=DEFAULT_PHYSICAL_FOV_MM, help="Physical FOV for body ROI in mm.")
+    parser.add_argument('--arch-fov-mm', type=float, default=DEFAULT_ARCH_PHYSICAL_FOV_MM, help="Physical FOV for posterior arch ROI in mm.")
     parser.add_argument('--splits-output', type=str, default='data/processed/aospine_splits.json', help="Output splits JSON.")
+    parser.add_argument('--save-banks-dir', type=str, default='data/processed/prototype_banks', help="Directory to save 5-fold prototype banks.")
+    parser.add_argument('--external-normals-dir', type=str, default='data/processed/external_normal_rois', help="Directory with external normal ROIs.")
+    parser.add_argument('--external-weight', type=float, default=0.3, help="Weight w for external normals pooling (default: 0.3).")
     parser.add_argument('--seed', type=int, default=42, help="Random seed.")
     args = parser.parse_args()
 
@@ -720,6 +753,7 @@ def main() -> int:
             ground_truth_file=args.ground_truth,
             output_dir=args.output_rois,
             fov_mm=args.fov_mm,
+            arch_fov_mm=args.arch_fov_mm,
         )
     else:
         manifest = json.loads(manifest_file.read_text(encoding='utf-8'))
@@ -741,12 +775,18 @@ def main() -> int:
     print(f"Total patients: {splits['total_patients']}, Total samples: {splits['total_samples']}")
     print(f"Zero leakage verified: {splits['zero_leakage_verified']}, Rare challenge: {splits['rare_class_challenge_patients']}")
 
-    # Validate Prototype Bank across all 5 folds
-    print("\n--- Evaluating Prototype Bank Across Folds (Zero Patient Leakage) ---")
-    bank = AOSpinePrototypeBank()
+    # Build, optionally ingest external normals, save, and validate Prototype Banks across all 5 folds
+    print("\n--- Building & Evaluating Prototype Banks Across Folds (Zero Patient Leakage) ---")
+    save_banks_dir = Path(args.save_banks_dir) if args.save_banks_dir else None
+    if save_banks_dir is not None:
+        save_banks_dir.mkdir(parents=True, exist_ok=True)
+    ext_dir = Path(args.external_normals_dir) if args.external_normals_dir else None
+    has_external = bool(ext_dir is not None and ext_dir.exists() and args.external_weight > 0)
+
     fold_evaluations = []
     for f in splits['folds']:
         fid = f['fold_id']
+        bank = AOSpinePrototypeBank()
         bank.build_from_fold(
             samples=clean_samples,
             train_sample_ids=f['train_sample_ids'],
@@ -754,6 +794,14 @@ def main() -> int:
             roi_dir=args.output_rois,
             fold_id=fid,
         )
+        if has_external and ext_dir is not None:
+            ext_cnt = bank.ingest_external_normals(ext_dir, external_weight=args.external_weight)
+            if fid == 0:
+                print(f"Ingested {ext_cnt} external normal prototypes (weight={args.external_weight}) into fold banks.")
+        if save_banks_dir is not None:
+            bank_path = save_banks_dir / f"bank_fold_{fid}.json"
+            bank.save(bank_path)
+            print(f"Saved fold {fid} bank to {bank_path}")
         res = bank.evaluate_fold_val(
             samples=clean_samples,
             val_sample_ids=f['val_sample_ids'],

@@ -1914,7 +1914,7 @@ class BodySession:
 
                 sx_p, sy_p = spacing_xy(spacing)
                 h_orig, w_orig = self.mask.shape
-                pad_mm = 60.0
+                pad_mm = 75.0
                 pad_c = max(0, int(round(pad_mm / sx_p)))
                 pad_r = max(0, int(round(pad_mm / sy_p)))
                 # Keep wide plane safely within BodyPlane's 4_000_000-pixel cap.

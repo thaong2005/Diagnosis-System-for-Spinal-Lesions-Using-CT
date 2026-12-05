@@ -266,6 +266,17 @@ class TestAOSpinePrototypeBank(unittest.TestCase):
         norm = np.linalg.norm(feats)
         self.assertAlmostEqual(float(norm), 1.0, places=4, msg="Feature vector must be L2-normalized")
 
+    def test_extract_roi_prototype_features_crops_center_80mm_arch(self):
+        """Phase 5.2b: peripheral artifacts outside central 80mm arch crop [19:109, 19:109] do not alter features."""
+        feats_clean = extract_roi_prototype_features(self.body_roi, self.arch_roi)
+        arch_outer_noise = self.arch_roi.copy()
+        arch_outer_noise[:, :19, :] = 0.99
+        arch_outer_noise[:, 109:, :] = 0.99
+        arch_outer_noise[:, :, :19] = 0.99
+        arch_outer_noise[:, :, 109:] = 0.99
+        feats_noisy = extract_roi_prototype_features(self.body_roi, arch_outer_noise)
+        np.testing.assert_allclose(feats_clean, feats_noisy, atol=1e-6)
+
     def test_prototype_bank_fold_isolation_and_zero_leakage(self):
         """Test Prototype Bank trains on fold train samples and evaluates on val samples with zero leakage."""
         # Setup synthetic dataset with 10 patients across 3 classes

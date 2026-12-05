@@ -125,6 +125,7 @@ class DualStreamAOSpineNet(nn.Module):
             nn.GELU(),
             nn.Linear(64, 1),
         )
+        self.tb_body_dropout = nn.Dropout(p=0.35)
         self.head_trans = nn.Sequential(
             nn.Linear(feature_dim * 2, 64),
             nn.GELU(),
@@ -160,11 +161,12 @@ class DualStreamAOSpineNet(nn.Module):
         f_body = self.body_encoder(body_roi)
         f_arch = self.arch_encoder(arch_roi)
         f_joint = torch.cat([f_body, f_arch], dim=-1)
+        f_tb_joint = torch.cat([self.tb_body_dropout(f_body), f_arch], dim=-1)
 
         logits_pw = self.head_pw(f_body)
         logits_ep2 = self.head_ep2(f_body)
         logits_fracture = self.head_fracture(f_body)
-        logits_tb = self.head_tb(f_joint)
+        logits_tb = self.head_tb(f_tb_joint)
         logits_trans = self.head_trans(f_joint)
 
         return {
@@ -258,9 +260,13 @@ class MaskedMultiConceptLoss(nn.Module):
         fracture_weight: float = 0.5,
         pos_weight_concepts: torch.Tensor | None = None,
         pos_weight_frac: float | torch.Tensor | None = None,
+        hard_negative_weight: float = 1.0,
+        normal_concept_weight: float = 1.0,
     ):
         super().__init__()
         self.fracture_weight = fracture_weight
+        self.hard_negative_weight = float(hard_negative_weight)
+        self.normal_concept_weight = float(normal_concept_weight)
         if pos_weight_concepts is not None:
             self.register_buffer('pos_weight_concepts', pos_weight_concepts.clone().detach().float())
         else:
@@ -314,11 +320,21 @@ class MaskedMultiConceptLoss(nn.Module):
         # BCE with logits: (B, 4)
         pw_c = self.pos_weight_concepts.to(logits_stack.device) if self.pos_weight_concepts is not None else None
         bce = F.binary_cross_entropy_with_logits(logits_stack, y_float, pos_weight=pw_c, reduction='none')
-        masked_bce = bce * mask_float
 
-        mask_sum = mask_float.sum()
-        if mask_sum > 0:
-            loss_concepts = masked_bce.sum() / mask_sum
+        if is_fractured is not None and (self.hard_negative_weight != 1.0 or self.normal_concept_weight != 1.0):
+            frac_col = is_fractured.float().view(-1, 1)
+            is_normal = frac_col < 0.5
+            is_hard_neg = (~is_normal) & (y_float < 0.5)
+            w_elem = torch.ones_like(y_float)
+            w_elem = torch.where(is_normal.expand_as(y_float), self.normal_concept_weight, w_elem)
+            w_elem = torch.where(is_hard_neg, self.hard_negative_weight, w_elem)
+            eff_mask = mask_float * w_elem
+        else:
+            eff_mask = mask_float
+
+        eff_sum = eff_mask.sum()
+        if eff_sum > 0:
+            loss_concepts = (bce * eff_mask).sum() / eff_sum.clamp_min(1e-6)
         else:
             loss_concepts = torch.tensor(0.0, device=logits_stack.device, requires_grad=True)
 

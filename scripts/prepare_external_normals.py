@@ -31,6 +31,7 @@ from spinal_ct.aospine_dataset import (
     extract_body_canal_roi_25d,
     extract_posterior_arch_roi_25d,
     DEFAULT_PHYSICAL_FOV_MM,
+    DEFAULT_ARCH_PHYSICAL_FOV_MM,
 )
 from spinal_ct.prototype_bank import (
     extract_roi_prototype_features,
@@ -82,6 +83,7 @@ def extract_external_normals(
     output_dir: Path | str,
     max_per_level: int = 40,
     fov_mm: float = DEFAULT_PHYSICAL_FOV_MM,
+    arch_fov_mm: float = DEFAULT_ARCH_PHYSICAL_FOV_MM,
     target_size: tuple[int, int] = (128, 128),
     save_npy: bool = True,
     case_limit: int | None = None,
@@ -319,7 +321,7 @@ def extract_external_normals(
                     sp_xyz,
                     body_mask=c_info['body_mask'],
                     slice_x_index=c_info['mid_x'],
-                    fov_mm=fov_mm,
+                    fov_mm=arch_fov_mm,
                     target_size=target_size,
                 )
                 feats = extract_roi_prototype_features(b_roi, a_roi)
@@ -355,6 +357,8 @@ def extract_external_normals(
     total_clean = sum(clean_normals_by_level.values())
     manifest = {
         'total_cases_scanned': cases_scanned,
+        'fov_mm': float(fov_mm),
+        'arch_fov_mm': float(arch_fov_mm),
         'clean_normals_by_level': clean_normals_by_level,
         'total_clean_normals': total_clean,
         'max_per_level': max_per_level,
@@ -392,6 +396,10 @@ def main():
                         help='Optional subset of levels (e.g. C3 C4 T5 or C3,C4).')
     parser.add_argument('--no-save-npy', action='store_true',
                         help='Skip saving .npy files (save features in manifest only).')
+    parser.add_argument('--fov-mm', type=float, default=DEFAULT_PHYSICAL_FOV_MM,
+                        help='Physical FOV for body ROI in mm (default: 80.0).')
+    parser.add_argument('--arch-fov-mm', type=float, default=DEFAULT_ARCH_PHYSICAL_FOV_MM,
+                        help='Physical FOV for posterior arch ROI in mm (default: 115.0).')
     parser.add_argument('--case-limit', type=int, default=None,
                         help='Optional case limit for quick dry-runs.')
     args = parser.parse_args()
@@ -404,6 +412,8 @@ def main():
         external_dir=args.external_dir,
         output_dir=args.output_dir,
         max_per_level=args.max_per_level,
+        fov_mm=args.fov_mm,
+        arch_fov_mm=args.arch_fov_mm,
         save_npy=not args.no_save_npy,
         case_limit=args.case_limit,
         levels=parsed_levels,

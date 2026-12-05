@@ -19,8 +19,11 @@ BONE_WINDOW_WIDTH = 1800.0
 SOFT_TISSUE_WINDOW_LEVEL = 50.0
 SOFT_TISSUE_WINDOW_WIDTH = 350.0
 
-# Standard Fixed Physical FOV for AO Spine ROI Extraction (0.625 mm/pixel at 128x128)
+# Standard Fixed Physical FOV for AO Spine ROI Extraction
+# - Body + Canal ROI: 80.0 mm (0.625 mm/pixel at 128x128)
+# - Posterior Arch ROI: 115.0 mm (~0.898 mm/pixel at 128x128) to capture adjacent spinous processes
 DEFAULT_PHYSICAL_FOV_MM = 80.0
+DEFAULT_ARCH_PHYSICAL_FOV_MM = 115.0
 
 
 def apply_ct_window(hu_array: np.ndarray, wl: float, ww: float) -> np.ndarray:
@@ -295,9 +298,9 @@ def extract_posterior_arch_roi_25d(
     target_size: tuple[int, int] = (128, 128),
     margin_mm: float = 6.0,
     parasagittal_slices: list[np.ndarray] | tuple[np.ndarray, np.ndarray] | None = None,
-    fov_mm: float = DEFAULT_PHYSICAL_FOV_MM,
+    fov_mm: float = DEFAULT_ARCH_PHYSICAL_FOV_MM,
 ) -> np.ndarray:
-    """Extract 5-channel 2.5D Posterior Arch ROI with Fixed Physical FOV (Isotropic 0.625 mm/px).
+    """Extract 5-channel 2.5D Posterior Arch ROI with Fixed Physical FOV (default 115.0 mm).
 
     Channels:
     - Ch 0: Mid-sagittal slice with Bone Window (WL=400, WW=1800).
@@ -325,7 +328,7 @@ def extract_posterior_arch_roi_25d(
     parasagittal_slices : list or tuple of np.ndarray, optional
         Precomputed parasagittal slices for 2D inputs.
     fov_mm : float
-        Fixed physical field-of-view in millimeters (default 80.0 mm).
+        Fixed physical field-of-view in millimeters (default 115.0 mm).
 
     Returns
     -------
