@@ -43,3 +43,4 @@ web/backend/demo_samples.local.json
 web/frontend/node_modules/
 web/frontend/dist/
 web/frontend/.env.local
+.github/copilot-instructions.md
