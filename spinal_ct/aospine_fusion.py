@@ -526,6 +526,8 @@ def fuse_vertebra_concept_probabilities(
     }
     if p_anom_val is not None:
         fused_probs['p_anomaly'] = p_anom_val
+    if dl_probs_used and 'p_fracture' in dl_probs_used:
+        fused_probs['dl_p_fracture'] = float(round(float(dl_probs_used['p_fracture']), 4))
 
     diagnostics = {
         'alpha_weights': alphas,

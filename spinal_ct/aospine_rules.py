@@ -26,6 +26,18 @@ SEVERITY_WEIGHTS = {
     'Normal': 0.02,
 }
 
+LOCALIZATION_CLASS_PRIOR = {
+    'C': 0.20,
+    'B3': 0.18,
+    'B2': 0.16,
+    'A4': 0.16,
+    'A3': 0.14,
+    'A2': 0.12,
+    'A1': 0.10,
+    'A0': 0.02,
+    'Normal': 0.00,
+}
+
 
 def fuzzy_sigmoid(x: float, threshold: float, temperature: float, invert: bool = False) -> float:
     """Map a physical measurement to a calibrated probability in [0.01, 0.99].
@@ -563,7 +575,7 @@ def evaluate_aospine_decision_tree(
         relative_collapse_ratio=round(rel_coll, 3),
         anterior_disc_angle_deg=round(disc_deg, 2),
         ha_hp_ratio=round(ha_hp, 3),
-        hm_hp_ratio=round(float(h_info.get('middle_posterior_ratio', 1.0)), 3),
+        hm_hp_ratio=round(float(metrics.get('hm_hp_ratio', h_info.get('middle_posterior_ratio', 1.0))), 3),
     )
 
     c_probs = dict(probs)
@@ -702,6 +714,7 @@ def rank_and_classify_spine(
             or is_ref_level
         ):
             ev['lesion_severity_score'] = 0.0
+            ev['localization_score'] = 0.0
             continue
         base_w = SEVERITY_WEIGHTS.get(cls_name, 0.05)
         p_abnormal = 1.0 - ev['class_probabilities'].get('Normal', 0.0)
@@ -733,7 +746,65 @@ def rank_and_classify_spine(
             score *= 0.75
         ev['lesion_severity_score'] = round(float(np.clip(score, 0.0, 1.0)), 4)
 
-    # Sort descending by severity score, placing excluded/reference levels at the end
+        if ev.get('is_fov_truncated', False):
+            ev['localization_score'] = 0.0
+            continue
+
+        collapse_ev = float(np.clip((0.92 - rel_coll) / 0.35, 0.0, 1.0))
+        wedge_ev = float(np.clip((0.85 - min(ha_r, hm_r)) / 0.30, 0.0, 1.0))
+        asym_ev = 0.50 if max(ha_r, hm_r) > 1.45 else 0.0
+        body_deform_ev = max(collapse_ev, wedge_ev, asym_ev)
+        dp_val = float(raw_m.get('delta_posterior_mm', 0.0))
+        pw_ev = float(np.clip(dp_val / 6.0, 0.0, 1.0)) * (
+            1.0 if body_deform_ev >= 0.15 else 0.35
+        )
+        trans_val = float(raw_m.get('translation_mm', 0.0))
+        disloc_ev = (
+            float(np.clip((trans_val - 3.5) / 4.0, 0.0, 1.0))
+            if cls_name == 'C' and body_deform_ev >= 0.15
+            else 0.0
+        )
+        cprobs = ev.get('concept_probs') or {}
+        has_dl_frac = 'dl_p_fracture' in cprobs
+        has_anom = 'p_anomaly' in cprobs
+        if has_dl_frac and has_anom:
+            visual_ev = (
+                0.55 * float(cprobs['dl_p_fracture'])
+                + 0.45 * float(cprobs['p_anomaly'])
+            )
+        elif has_anom:
+            visual_ev = float(cprobs['p_anomaly'])
+        elif has_dl_frac:
+            visual_ev = float(cprobs['dl_p_fracture'])
+        else:
+            visual_ev = 0.50 * p_abnormal
+
+        if cls_name == 'B3' and float(raw_m.get('anterior_disc_angle_deg', 0.0)) >= 25.0:
+            body_deform_ev = max(body_deform_ev, 0.65)
+
+        ao_prior = LOCALIZATION_CLASS_PRIOR.get(cls_name, 0.05)
+        loc_score = (
+            0.35 * visual_ev
+            + 0.30 * body_deform_ev
+            + 0.15 * pw_ev
+            + 0.10 * disloc_ev
+            + ao_prior * p_abnormal * (0.50 + 0.50 * conf)
+        )
+        if (
+            cls_name != 'B3'
+            and rel_coll >= 0.92
+            and 0.85 <= ha_r <= 1.35
+            and 0.85 <= hm_r <= 1.35
+            and (
+                (has_dl_frac and float(cprobs['dl_p_fracture']) < 0.25)
+                or (has_anom and float(cprobs['p_anomaly']) < 0.40)
+                or (not has_dl_frac and not has_anom)
+            )
+        ):
+            loc_score *= 0.55
+        ev['localization_score'] = round(float(np.clip(loc_score, 0.0, 1.0)), 4)
+
+    # Sort by localization evidence, then severity, placing excluded/reference levels last.
     def _rank_sort_key(ev: dict[str, Any]):
         cls = ev.get('predicted_class', '')
         lvl = str(ev.get('level', '')).upper()
@@ -755,6 +826,7 @@ def rank_and_classify_spine(
         p_anom_tie = float(ev.get('concept_probs', {}).get('p_anomaly', 0.0))
         return (
             1 if is_excluded else 0,
+            -ev.get('localization_score', ev.get('lesion_severity_score', 0.0)),
             -ev.get('lesion_severity_score', 0.0),
             -round(p_abn_tie, 4),
             -round(p_anom_tie, 4),
@@ -771,6 +843,7 @@ def rank_and_classify_spine(
         primary_aospine_class=top1['predicted_class'],
         confidence=top1['confidence'],
         severity_score=top1['lesion_severity_score'],
+        localization_score=top1.get('localization_score', top1['lesion_severity_score']),
         secondary_subtype=top1.get('secondary_subtype'),
         top2_levels=top2_levels,
         has_surgical_instability=bool(top1['predicted_class'] in ('C', 'B3', 'B2', 'A4')),

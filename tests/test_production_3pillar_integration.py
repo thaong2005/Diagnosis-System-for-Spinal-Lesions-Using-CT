@@ -476,6 +476,93 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
         self.assertEqual(s_c5.aospine['fusion_diagnostics'].get('prototype_result'), {})
         self.assertEqual(s_c5.aospine['predicted_class'], 'Normal')
 
+    def test_phase53_detect_broken_spine_mask_triggers_on_geometry_only(self):
+        """Detect poor segmentation geometry, ratios and internal level gaps without using labels."""
+        from spinal_ct.localization import AOSPINE_TARGET_LEVELS
+        from scripts.run_batch_diagnosis import detect_broken_spine_mask
+
+        def vertebra(level, *, q_seg=0.90, rel_coll=0.90, ha_hp=1.00, hm_hp=1.00):
+            return {
+                'level': level,
+                'ai_mode': 'full_3pillar',
+                'is_fov_truncated': False,
+                'raw_metrics': {
+                    'relative_collapse_ratio': rel_coll,
+                    'ha_hp_ratio': ha_hp,
+                    'hm_hp_ratio': hm_hp,
+                },
+                'fusion_diagnostics': {'q_seg': q_seg},
+            }
+
+        broken = {
+            'ranked_vertebrae': [
+                vertebra('T10', q_seg=0.39),
+                vertebra('T11', ha_hp=1.81),
+                vertebra('T12'),
+                vertebra('L2'),
+            ],
+        }
+        reasons = detect_broken_spine_mask(broken)
+        self.assertTrue(any('q_seg=0.390 < 0.40' in reason for reason in reasons))
+        self.assertTrue(any('ha_hp_ratio=1.810 > 1.80' in reason for reason in reasons))
+        self.assertTrue(any('L1' in reason for reason in reasons))
+
+        normal = {
+            'ranked_vertebrae': [vertebra(level) for level in AOSPINE_TARGET_LEVELS],
+        }
+        self.assertEqual(detect_broken_spine_mask(normal), [])
+
+    def test_phase53b_detect_broken_spine_mask_ignores_fov_border_level(self):
+        from spinal_ct.localization import AOSPINE_TARGET_LEVELS
+        from scripts.run_batch_diagnosis import detect_broken_spine_mask
+
+        def vertebra(level):
+            return {
+                'level': level,
+                'ai_mode': 'full_3pillar',
+                'predicted_class': 'A1',
+                'raw_metrics': {
+                    'relative_collapse_ratio': 0.90,
+                    'ha_hp_ratio': 1.00,
+                    'hm_hp_ratio': 1.00,
+                },
+                'fusion_diagnostics': {'q_seg': 0.90},
+            }
+
+        border = vertebra(AOSPINE_TARGET_LEVELS[0])
+        border['predicted_class'] = 'Ngoài vùng khảo sát (Chạm biên CT)'
+        border['fusion_diagnostics']['q_seg'] = 0.10
+        normal = [vertebra(level) for level in AOSPINE_TARGET_LEVELS[1:]]
+
+        self.assertEqual(
+            detect_broken_spine_mask({'ranked_vertebrae': [border, *normal]}),
+            [],
+        )
+
+    def test_phase53_fusion_preserves_raw_dl_fracture_probability(self):
+        from spinal_ct.aospine_fusion import fuse_vertebra_concept_probabilities
+
+        fused_probs, _ = fuse_vertebra_concept_probabilities(
+            {
+                'level': 'T10',
+                'q_seg': 0.90,
+                'ha_hp_ratio': 1.00,
+                'hm_hp_ratio': 1.00,
+                'relative_collapse_ratio': 1.00,
+                'delta_posterior_mm': 0.0,
+                'translation_mm': 0.0,
+            },
+            dl_probs={
+                'p_fracture': 0.71234,
+                'p_pw': 0.10,
+                'p_ep2': 0.10,
+                'p_post_tb': 0.10,
+                'p_ant_tb': 0.10,
+                'p_trans': 0.10,
+            },
+        )
+        self.assertEqual(fused_probs['dl_p_fracture'], 0.7123)
+
     def test_body_session_source_ct_roi_parity_and_signature(self):
         """Hotfix 3.2 Task 1: source_ct gives 80x80mm full context + true Axial Ch3 without altering _signature."""
         import SimpleITK as sitk
