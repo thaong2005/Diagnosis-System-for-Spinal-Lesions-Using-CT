@@ -54,6 +54,18 @@ class TestAOSpineRules(unittest.TestCase):
         self.assertFalse(res['modifier_m1'])
         self.assertIn('Đốt sống bình thường', res['clinical_rationale_vi'])
 
+    def test_hm_hp_ratio_prefers_explicit_metric_over_height_fallback(self):
+        metrics = {
+            'level': 'L2',
+            'ha_hp_ratio': 1.0,
+            'hm_hp_ratio': 0.65,
+            'heights': {'middle_posterior_ratio': 1.20},
+        }
+
+        result = evaluate_aospine_decision_tree(metrics)
+
+        self.assertEqual(result['raw_metrics']['hm_hp_ratio'], 0.65)
+
     def test_case_a1_wedge_compression(self):
         """Test A1 wedge compression: anterior loss Ha/Hp = 0.72, posterior wall intact (0.2 mm)."""
         metrics = {
@@ -511,6 +523,107 @@ class TestAOSpineRules(unittest.TestCase):
         scores = {v['level']: v['lesion_severity_score'] for v in res['ranked_vertebrae']}
         self.assertGreater(scores['T12'], scores['L1'])
         self.assertEqual(res['patient_summary']['primary_lesion_level'], 'T12')
+
+    def test_phase53_localization_score_prevents_intact_type_c_or_b2_stealing_top1(self):
+        """Localization evidence ranks a fractured body above an intact false-positive class."""
+        intact_type_c = {
+            'level': 'L5',
+            'q_seg': 0.90,
+            'ha_hp_ratio': 1.00,
+            'hm_hp_ratio': 1.00,
+            'relative_collapse_ratio': 0.95,
+            'delta_posterior_mm': 0.0,
+            'isp_ratio': 1.00,
+            'translation_mm': 6.5,
+        }
+        fractured_l2 = {
+            'level': 'L2',
+            'q_seg': 0.90,
+            'ha_hp_ratio': 0.72,
+            'hm_hp_ratio': 0.72,
+            'relative_collapse_ratio': 0.72,
+            'delta_posterior_mm': 5.9,
+            'isp_ratio': 1.00,
+            'translation_mm': 0.2,
+        }
+        false_c_probs = {
+            'p_trans': 0.90, 'p_ant_tb': 0.01, 'p_post_tb': 0.01,
+            'p_pw': 0.05, 'p_ep2': 0.01, 'p_fracture': 0.10,
+            'p_split': 0.0, 'p_anomaly': 0.35, 'dl_p_fracture': 0.10,
+        }
+        fracture_probs = {
+            'p_trans': 0.05, 'p_ant_tb': 0.01, 'p_post_tb': 0.01,
+            'p_pw': 0.90, 'p_ep2': 0.30, 'p_fracture': 0.85,
+            'p_split': 0.0, 'p_anomaly': 0.78, 'dl_p_fracture': 0.65,
+        }
+
+        result = rank_and_classify_spine(
+            [intact_type_c, fractured_l2],
+            [false_c_probs, fracture_probs],
+        )
+        by_level = {item['level']: item for item in result['ranked_vertebrae']}
+        self.assertEqual(by_level['L5']['predicted_class'], 'C')
+        self.assertIn(by_level['L2']['predicted_class'], ('A3', 'A4'))
+        self.assertGreater(by_level['L2']['localization_score'], by_level['L5']['localization_score'])
+        self.assertEqual(result['patient_summary']['primary_lesion_level'], 'L2')
+        self.assertEqual(
+            result['patient_summary']['localization_score'],
+            by_level['L2']['localization_score'],
+        )
+
+        true_type_c = {
+            'level': 'T12',
+            'q_seg': 0.90,
+            'ha_hp_ratio': 2.03,
+            'hm_hp_ratio': 1.15,
+            'relative_collapse_ratio': 1.01,
+            'delta_posterior_mm': 4.2,
+            'isp_ratio': 1.00,
+            'translation_mm': 6.5,
+        }
+        true_c_probs = {
+            'p_trans': 0.90, 'p_ant_tb': 0.01, 'p_post_tb': 0.01,
+            'p_pw': 0.70, 'p_ep2': 0.10, 'p_fracture': 0.85,
+            'p_split': 0.0, 'p_anomaly': 0.78, 'dl_p_fracture': 0.80,
+        }
+        true_c_result = rank_and_classify_spine(
+            [true_type_c, fractured_l2],
+            [true_c_probs, fracture_probs],
+        )
+        self.assertEqual(true_c_result['ranked_vertebrae'][0]['level'], 'T12')
+        self.assertEqual(true_c_result['ranked_vertebrae'][0]['predicted_class'], 'C')
+
+    def test_phase53b_missing_image_evidence_gets_reduced_localization_score(self):
+        metrics = {
+            'level': 'C3',
+            'q_seg': 0.90,
+            'ha_hp_ratio': 1.00,
+            'hm_hp_ratio': 1.00,
+            'relative_collapse_ratio': 0.98,
+            'delta_posterior_mm': 0.0,
+            'isp_ratio': 1.00,
+            'translation_mm': 6.5,
+        }
+        concept_probs = {
+            'p_trans': 0.90,
+            'p_ant_tb': 0.01,
+            'p_post_tb': 0.01,
+            'p_pw': 0.05,
+            'p_ep2': 0.01,
+            'p_fracture': 0.10,
+            'p_split': 0.0,
+        }
+
+        result = rank_and_classify_spine([metrics], [concept_probs])
+        vertebra = result['ranked_vertebrae'][0]
+        p_abnormal = 1.0 - vertebra['class_probabilities']['Normal']
+        expected = (
+            0.35 * 0.50 * p_abnormal
+            + 0.20 * p_abnormal * (0.50 + 0.50 * vertebra['confidence'])
+        ) * 0.55
+
+        self.assertEqual(vertebra['predicted_class'], 'C')
+        self.assertEqual(vertebra['localization_score'], round(expected, 4))
 
 
 if __name__ == '__main__':

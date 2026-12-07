@@ -2867,6 +2867,7 @@ class SpineSession:
             p_anom_tie = float(ev.get('concept_probs', {}).get('p_anomaly', 0.0))
             return (
                 1 if is_excluded else 0,
+                -ev.get('localization_score', ev.get('lesion_severity_score', 0.0)),
                 -ev.get('lesion_severity_score', 0.0),
                 -round(p_abn_tie, 4),
                 -round(p_anom_tie, 4),

@@ -331,6 +331,61 @@ def run_morphometry_and_classification(
     return ranked
 
 
+def detect_broken_spine_mask(diag_res: dict[str, Any]) -> list[str]:
+    """Detect mask discontinuities using vertebral geometry only."""
+    ranked_vertebrae = diag_res.get('ranked_vertebrae') or []
+    valid_by_level: dict[str, dict[str, Any]] = {}
+    for vertebra in ranked_vertebrae:
+        level = str(vertebra.get('level', '')).upper()
+        if level not in AOSPINE_TARGET_LEVELS:
+            continue
+        raw_metrics = vertebra.get('raw_metrics') or {}
+        if (
+            vertebra.get('is_fov_truncated', raw_metrics.get('is_fov_truncated', False))
+            or vertebra.get('predicted_class') == 'Ngoài vùng khảo sát (Chạm biên CT)'
+            or level in ANATOMICAL_REFERENCE_LEVELS
+            or vertebra.get('ai_mode') == 'anatomical_reference'
+        ):
+            continue
+        valid_by_level[level] = vertebra
+
+    reasons: list[str] = []
+    for level in AOSPINE_TARGET_LEVELS:
+        vertebra = valid_by_level.get(level)
+        if vertebra is None:
+            continue
+        raw_metrics = vertebra.get('raw_metrics') or {}
+        fusion_diagnostics = vertebra.get('fusion_diagnostics') or {}
+        q_seg = float(fusion_diagnostics.get('q_seg', 1.0))
+        rel_coll = float(raw_metrics.get('relative_collapse_ratio', 1.0))
+        ha_hp = float(raw_metrics.get('ha_hp_ratio', 1.0))
+        hm_hp = float(raw_metrics.get('hm_hp_ratio', 1.0))
+
+        if q_seg < 0.40:
+            reasons.append(f'{level}: q_seg={q_seg:.3f} < 0.40')
+        if rel_coll < 0.25:
+            reasons.append(f'{level}: relative_collapse_ratio={rel_coll:.3f} < 0.25')
+        if ha_hp > 1.80:
+            reasons.append(f'{level}: ha_hp_ratio={ha_hp:.3f} > 1.80')
+        if hm_hp > 1.80:
+            reasons.append(f'{level}: hm_hp_ratio={hm_hp:.3f} > 1.80')
+
+    present_levels = [level for level in AOSPINE_TARGET_LEVELS if level in valid_by_level]
+    if len(present_levels) > 1:
+        first_idx = AOSPINE_TARGET_LEVELS.index(present_levels[0])
+        last_idx = AOSPINE_TARGET_LEVELS.index(present_levels[-1])
+        missing_levels = [
+            level for level in AOSPINE_TARGET_LEVELS[first_idx:last_idx + 1]
+            if level not in valid_by_level
+        ]
+        if missing_levels:
+            reasons.append(
+                f"Khuyết đốt nội bộ trong chuỗi T10–L5: {', '.join(missing_levels)}"
+            )
+
+    return reasons
+
+
 def load_ground_truth_map(gt_path: Path) -> dict[str, dict[str, Any]]:
     """Load ground truth mapping from data ngay 27.09.2026.csv."""
     gt_map: dict[str, dict[str, Any]] = {}
@@ -616,6 +671,7 @@ def run_batch_diagnosis(
     output_root: Path | str = ROOT / 'data/output',
     categories: tuple[str, ...] | list[str] | None = None,
     levels_scope: str = 'all',
+    auto_refine_broken_mask: bool = False,
 ) -> dict[str, Any]:
     """Run batch diagnosis in Production mode or strict 5-Fold Out-Of-Fold (OOF) mode."""
     import spinal_ct.morphometry as morph_mod
@@ -681,6 +737,8 @@ def run_batch_diagnosis(
         out_patient_dir = Path(output_root) / slug
         out_dvcs = out_patient_dir / 'dinh_vi_cot_song'
         out_dvcs.mkdir(parents=True, exist_ok=True)
+        mask_refined_15mm = False
+        mask_refine_reasons: list[str] = []
 
         # Keep OOF artifacts separated from production diagnosis_result.json
         diag_filename = 'diagnosis_result_oof.json' if oof else 'diagnosis_result.json'
@@ -811,6 +869,71 @@ def run_batch_diagnosis(
             )
             elapsed_diag = time.time() - t_diag_start
 
+            if auto_refine_broken_mask and best_mask is not None:
+                is_fast_mask = False
+                for parent in best_mask.parents:
+                    if parent == out_dvcs:
+                        break
+                    if 'fast' in parent.name.lower():
+                        is_fast_mask = True
+                        break
+
+                existing_15mm_masks = []
+                for run_dir in out_dvcs.glob('run_1.5mm_*'):
+                    if run_dir.is_dir():
+                        existing_15mm_masks.extend(run_dir.rglob('vertebrae.nii.gz'))
+                        existing_15mm_masks.extend(run_dir.rglob('consensus.nii.gz'))
+                has_matching_15mm_mask = any(
+                    mask.is_file() and same_geometry(ct_img, sitk.ReadImage(str(mask)))
+                    for mask in existing_15mm_masks
+                )
+
+                if is_fast_mask and not has_matching_15mm_mask:
+                    mask_refine_reasons = detect_broken_spine_mask(diag_res)
+                    if mask_refine_reasons and backend.is_file():
+                        run_out_dir = out_dvcs / f"run_1.5mm_{time.strftime('%Y%m%d_%H%M%S')}"
+                        cmd = [
+                            str(ROOT / '.venv/Scripts/python.exe'),
+                            '-m', 'tools.localize_vertebrae',
+                            '--backend', str(backend),
+                            '--input', str(p_dir),
+                            '--series-uid', series_uid,
+                            '--output', str(run_out_dir),
+                            '--device', 'cpu',
+                        ]
+                        print(
+                            f"  -> Mask --fast có dấu hiệu vỡ ({'; '.join(mask_refine_reasons)}); "
+                            "đang phân đoạn lại ở độ phân giải 1.5 mm..."
+                        )
+                        res = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+                        if res.returncode != 0:
+                            err_msg = res.stderr.strip() or res.stdout.strip()
+                            raise RuntimeError(
+                                f"Phân đoạn lại 1.5 mm thất bại (exit {res.returncode}): {err_msg[:300]}"
+                            )
+
+                        refined_mask = run_out_dir / 'vertebrae.nii.gz'
+                        if not refined_mask.is_file():
+                            consensus_mask = run_out_dir / 'monte_carlo' / 'consensus.nii.gz'
+                            if consensus_mask.is_file():
+                                refined_mask = consensus_mask
+                            else:
+                                raise FileNotFoundError("Không tìm thấy mask sau phân đoạn lại 1.5 mm.")
+                        if not same_geometry(ct_img, sitk.ReadImage(str(refined_mask))):
+                            raise RuntimeError("Mask 1.5 mm mới không khớp hình học CT đã chọn.")
+
+                        best_mask = refined_mask
+                        diag_res = run_morphometry_and_classification(
+                            best_mask,
+                            ct_img,
+                            patient_id=slug,
+                            spine_levels=scope_levels,
+                            inference_engine=fold_engine,
+                            prototype_bank=fold_bank,
+                        )
+                        elapsed_diag = time.time() - t_diag_start
+                        mask_refined_15mm = True
+
             if oof and (morph_mod._INFERENCE_ENGINE is not None or morph_mod._PROTOTYPE_BANK is not None):
                 raise RuntimeError("Singleton Isolation Violation: _INFERENCE_ENGINE/_PROTOTYPE_BANK populated during OOF!")
 
@@ -863,6 +986,8 @@ def run_batch_diagnosis(
                 'series_uid': series_uid,
                 'slices': selected_series['slices'],
                 'mask_path': mask_path_str,
+                'mask_refined_15mm': mask_refined_15mm,
+                'mask_refine_reasons': mask_refine_reasons,
                 'has_data': True,
                 'has_3pillar_fusion': True,
                 'evaluation_mode': '5fold_oof' if oof else 'production',
@@ -1023,6 +1148,7 @@ def main():
     parser.add_argument('--banks-dir', type=str, default=str(ROOT / 'data/processed/prototype_banks'), help='Directory containing per-fold prototype bank JSONs')
     parser.add_argument('--manifest', type=str, default=str(ROOT / 'data/processed/aospine_rois/manifest.json'), help='Path to ROI manifest JSON')
     parser.add_argument('--levels-scope', choices=['all', 't10-l5'], default='all', help='Vertebra scope: all (C1-S1) or t10-l5')
+    parser.add_argument('--auto-refine-broken-mask', action='store_true', default=False, help='Re-segment broken fast masks at 1.5 mm resolution')
     parser.add_argument('--output', type=str, default=None, help='Optional output summary JSON path')
     args = parser.parse_args()
 
@@ -1037,6 +1163,7 @@ def main():
         manifest_path=args.manifest,
         output_path=args.output,
         levels_scope=args.levels_scope,
+        auto_refine_broken_mask=args.auto_refine_broken_mask,
     )
 
 
