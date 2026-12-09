@@ -625,6 +625,36 @@ class TestAOSpineRules(unittest.TestCase):
         self.assertEqual(vertebra['predicted_class'], 'C')
         self.assertEqual(vertebra['localization_score'], round(expected, 4))
 
+    def test_phase54_b2_blocked_by_burst_and_m1_above_145(self):
+        """Phase 5.4: burst (s_pw >= 0.50) blocks B2 when s_post_tb < 0.45 even with isp >= 1.45, and sets M1."""
+        metrics = {
+            'level': 'L1',
+            'ha_hp_ratio': 0.54,
+            'hm_hp_ratio': 0.54,
+            'relative_collapse_ratio': 0.70,
+            'delta_posterior_mm': 5.16,
+            'isp_ratio': 1.62,
+            'translation_mm': 1.01,
+            'q_seg': 0.61,
+        }
+        probs_suppressed_tb = {
+            'p_trans': 0.04,
+            'p_ant_tb': 0.01,
+            'p_post_tb': 0.25,
+            'p_pw': 0.76,
+            'p_ep2': 0.54,
+            'p_fracture': 0.77,
+            'p_split': 0.0,
+        }
+        res = evaluate_aospine_decision_tree(metrics, fused_concept_probs=probs_suppressed_tb)
+        self.assertEqual(res['predicted_class'], 'A4')
+        self.assertTrue(res['modifier_m1'])
+
+        # Pure rule mode (without fused_concept_probs) preserves B2 when isp_ratio=1.62
+        res_rule = evaluate_aospine_decision_tree(metrics)
+        self.assertEqual(res_rule['predicted_class'], 'B2')
+        self.assertFalse(res_rule['modifier_m1'])
+
 
 if __name__ == '__main__':
     unittest.main()

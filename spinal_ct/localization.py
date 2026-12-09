@@ -130,6 +130,7 @@ def get_region_biomech_config(level: str) -> dict:
         'fov_combo_height_mm': fov_combo_height_mm,
         'fov_combo_area_mm2': fov_combo_area_mm2,
         'arch_area_ref_mm2': arch_area_ref_mm2,
+        'mid_thoracic_border_guard': (lvl in ('T5', 'T6', 'T7', 'T8', 'T9')),
     }
 
 

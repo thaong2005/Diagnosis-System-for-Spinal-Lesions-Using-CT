@@ -672,6 +672,7 @@ def run_batch_diagnosis(
     categories: tuple[str, ...] | list[str] | None = None,
     levels_scope: str = 'all',
     auto_refine_broken_mask: bool = False,
+    existing_masks_only: bool = False,
 ) -> dict[str, Any]:
     """Run batch diagnosis in Production mode or strict 5-Fold Out-Of-Fold (OOF) mode."""
     import spinal_ct.morphometry as morph_mod
@@ -697,6 +698,7 @@ def run_batch_diagnosis(
     raw_categories = list(categories) if categories is not None else list(DEFAULT_RAW_CATEGORIES)
     patients: list[tuple[str, Path]] = []
     skipped_unlabeled_oof: list[str] = []
+    skipped_missing_masks: list[str] = []
     for cat in raw_categories:
         cat_dir = Path(raw_root) / cat
         if not cat_dir.is_dir():
@@ -710,6 +712,15 @@ def run_batch_diagnosis(
                 if not in_splits:
                     skipped_unlabeled_oof.append(f"{cat}/{p_dir.name}")
                     continue
+            if existing_masks_only:
+                dvcs_dir = Path(output_root) / slugify(p_dir.name) / 'dinh_vi_cot_song'
+                has_existing_mask = dvcs_dir.is_dir() and (
+                    any(dvcs_dir.glob('**/vertebrae.nii.gz'))
+                    or any(dvcs_dir.glob('**/consensus.nii.gz'))
+                )
+                if not has_existing_mask:
+                    skipped_missing_masks.append(f"{cat}/{p_dir.name}")
+                    continue
             patients.append((cat, p_dir))
 
     if limit:
@@ -721,6 +732,8 @@ def run_batch_diagnosis(
     print(f"Chế độ Force Re-diagnosis: {force} | OOF: {oof}\n")
     if skipped_unlabeled_oof:
         print(f"OOF Zero-Leakage Guard: Đã loại {len(skipped_unlabeled_oof)} thư mục ngoài CSV: {skipped_unlabeled_oof}\n")
+    if skipped_missing_masks:
+        print(f"Existing-Masks-Only: Đã bỏ qua {len(skipped_missing_masks)} ca chưa có mask: {skipped_missing_masks}\n")
 
     results: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
@@ -739,6 +752,7 @@ def run_batch_diagnosis(
         out_dvcs.mkdir(parents=True, exist_ok=True)
         mask_refined_15mm = False
         mask_refine_reasons: list[str] = []
+        mask_refine_fallback_reason: str | None = None
 
         # Keep OOF artifacts separated from production diagnosis_result.json
         diag_filename = 'diagnosis_result_oof.json' if oof else 'diagnosis_result.json'
@@ -821,6 +835,10 @@ def run_batch_diagnosis(
 
             # 3. Localize if mask not already present
             if not best_mask:
+                if existing_masks_only:
+                    print("  -> BỎ QUA: Không có mask khớp hình học khi bật --existing-masks-only.")
+                    skipped.append({'category': cat, 'patient_name': p_name, 'slug': slug, 'reason': 'missing_matching_mask'})
+                    continue
                 if not backend.is_file():
                     raise FileNotFoundError(f"Không tìm thấy backend phân đoạn: {backend}")
                 run_tag = f"run_{'fast_' if fast else ''}{time.strftime('%Y%m%d_%H%M%S')}"
@@ -883,10 +901,16 @@ def run_batch_diagnosis(
                     if run_dir.is_dir():
                         existing_15mm_masks.extend(run_dir.rglob('vertebrae.nii.gz'))
                         existing_15mm_masks.extend(run_dir.rglob('consensus.nii.gz'))
-                has_matching_15mm_mask = any(
-                    mask.is_file() and same_geometry(ct_img, sitk.ReadImage(str(mask)))
-                    for mask in existing_15mm_masks
-                )
+                has_matching_15mm_mask = False
+                for mask in existing_15mm_masks:
+                    if not mask.is_file():
+                        continue
+                    try:
+                        if same_geometry(ct_img, sitk.ReadImage(str(mask))):
+                            has_matching_15mm_mask = True
+                            break
+                    except Exception:
+                        continue
 
                 if is_fast_mask and not has_matching_15mm_mask:
                     mask_refine_reasons = detect_broken_spine_mask(diag_res)
@@ -905,34 +929,43 @@ def run_batch_diagnosis(
                             f"  -> Mask --fast có dấu hiệu vỡ ({'; '.join(mask_refine_reasons)}); "
                             "đang phân đoạn lại ở độ phân giải 1.5 mm..."
                         )
-                        res = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
-                        if res.returncode != 0:
-                            err_msg = res.stderr.strip() or res.stdout.strip()
-                            raise RuntimeError(
-                                f"Phân đoạn lại 1.5 mm thất bại (exit {res.returncode}): {err_msg[:300]}"
+                        try:
+                            res = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+                            if res.returncode != 0:
+                                err_msg = res.stderr.strip() or res.stdout.strip()
+                                raise RuntimeError(
+                                    f"Phân đoạn lại 1.5 mm thất bại (exit {res.returncode}): {err_msg[:300]}"
+                                )
+
+                            refined_mask = run_out_dir / 'vertebrae.nii.gz'
+                            if not refined_mask.is_file():
+                                consensus_mask = run_out_dir / 'monte_carlo' / 'consensus.nii.gz'
+                                if consensus_mask.is_file():
+                                    refined_mask = consensus_mask
+                                else:
+                                    raise FileNotFoundError("Không tìm thấy mask sau phân đoạn lại 1.5 mm.")
+                            if not same_geometry(ct_img, sitk.ReadImage(str(refined_mask))):
+                                raise RuntimeError("Mask 1.5 mm mới không khớp hình học CT đã chọn.")
+
+                            refined_diag_res = run_morphometry_and_classification(
+                                refined_mask,
+                                ct_img,
+                                patient_id=slug,
+                                spine_levels=scope_levels,
+                                inference_engine=fold_engine,
+                                prototype_bank=fold_bank,
                             )
-
-                        refined_mask = run_out_dir / 'vertebrae.nii.gz'
-                        if not refined_mask.is_file():
-                            consensus_mask = run_out_dir / 'monte_carlo' / 'consensus.nii.gz'
-                            if consensus_mask.is_file():
-                                refined_mask = consensus_mask
-                            else:
-                                raise FileNotFoundError("Không tìm thấy mask sau phân đoạn lại 1.5 mm.")
-                        if not same_geometry(ct_img, sitk.ReadImage(str(refined_mask))):
-                            raise RuntimeError("Mask 1.5 mm mới không khớp hình học CT đã chọn.")
-
-                        best_mask = refined_mask
-                        diag_res = run_morphometry_and_classification(
-                            best_mask,
-                            ct_img,
-                            patient_id=slug,
-                            spine_levels=scope_levels,
-                            inference_engine=fold_engine,
-                            prototype_bank=fold_bank,
-                        )
-                        elapsed_diag = time.time() - t_diag_start
-                        mask_refined_15mm = True
+                            best_mask = refined_mask
+                            diag_res = refined_diag_res
+                            elapsed_diag = time.time() - t_diag_start
+                            mask_refined_15mm = True
+                        except (subprocess.TimeoutExpired, RuntimeError, FileNotFoundError, Exception) as refine_exc:
+                            mask_refined_15mm = False
+                            mask_refine_fallback_reason = f"{type(refine_exc).__name__}: {refine_exc}"
+                            print(
+                                f"  -> CẢNH BÁO: Tinh chỉnh 1.5 mm không thành công ({mask_refine_fallback_reason}); "
+                                "giữ kết quả từ mask --fast."
+                            )
 
             if oof and (morph_mod._INFERENCE_ENGINE is not None or morph_mod._PROTOTYPE_BANK is not None):
                 raise RuntimeError("Singleton Isolation Violation: _INFERENCE_ENGINE/_PROTOTYPE_BANK populated during OOF!")
@@ -988,6 +1021,7 @@ def run_batch_diagnosis(
                 'mask_path': mask_path_str,
                 'mask_refined_15mm': mask_refined_15mm,
                 'mask_refine_reasons': mask_refine_reasons,
+                'mask_refine_fallback_reason': mask_refine_fallback_reason,
                 'has_data': True,
                 'has_3pillar_fusion': True,
                 'evaluation_mode': '5fold_oof' if oof else 'production',
@@ -1099,6 +1133,7 @@ def run_batch_diagnosis(
         'levels_scope': levels_scope,
         'singleton_isolated': singleton_isolated,
         'skipped_unlabeled_oof': skipped_unlabeled_oof,
+        'skipped_missing_masks': skipped_missing_masks,
         'total_cases': len(patients),
         'evaluated_cases': n_eval,
         'unlabeled_cases_count': len(unlabeled_cases),
@@ -1149,6 +1184,7 @@ def main():
     parser.add_argument('--manifest', type=str, default=str(ROOT / 'data/processed/aospine_rois/manifest.json'), help='Path to ROI manifest JSON')
     parser.add_argument('--levels-scope', choices=['all', 't10-l5'], default='all', help='Vertebra scope: all (C1-S1) or t10-l5')
     parser.add_argument('--auto-refine-broken-mask', action='store_true', default=False, help='Re-segment broken fast masks at 1.5 mm resolution')
+    parser.add_argument('--existing-masks-only', action='store_true', default=False, help='Only run diagnosis on patients that already have segmentation masks')
     parser.add_argument('--output', type=str, default=None, help='Optional output summary JSON path')
     args = parser.parse_args()
 
@@ -1164,6 +1200,7 @@ def main():
         output_path=args.output,
         levels_scope=args.levels_scope,
         auto_refine_broken_mask=args.auto_refine_broken_mask,
+        existing_masks_only=args.existing_masks_only,
     )
 
 

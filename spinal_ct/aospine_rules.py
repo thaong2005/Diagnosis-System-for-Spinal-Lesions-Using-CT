@@ -432,9 +432,15 @@ def evaluate_aospine_decision_tree(
     # Priority routing C > B > A > Normal
     # Type C requires confirmed translation/dislocation (s_trans >= 0.50)
     s_c = s_trans if s_trans >= 0.50 else 0.0
-    # Clear burst (s_pw >= 0.50) without clear interspinous widening (isp_ratio < 1.45)
-    # requires s_post_tb >= 0.55 before B2 overtakes A3/A4 (keeps 1.15-1.45 in Modifier M1).
-    b2_blocked_by_burst = (s_pw >= 0.50 and isp_ratio < 1.45 and s_post_tb < 0.55)
+    # Clear burst (s_pw >= 0.50) requires confirmed distraction (s_post_tb >= 0.45 overall,
+    # and >= 0.55 when isp_ratio < 1.45) before B2 overtakes A3/A4.
+    b2_blocked_by_burst = (
+        s_pw >= 0.50
+        and (
+            s_post_tb < 0.45
+            or (isp_ratio < 1.45 and s_post_tb < 0.55)
+        )
+    )
     s_b2_eff = 0.0 if b2_blocked_by_burst else s_post_tb
     s_bc = max(s_c, s_ant_tb, s_b2_eff)
     s_bc_normal = max(s_c, s_ant_tb, s_post_tb)
@@ -489,12 +495,12 @@ def evaluate_aospine_decision_tree(
             secondary_subtype = 'A1'
 
     # Modifiers
-    modifier_m1 = bool((1.15 < isp_ratio < 1.45 or (is_classic_a1_wedge and 1.15 < isp_ratio < 1.60)) and predicted_class not in ('B2', 'C', 'Normal'))
+    modifier_m1 = bool(isp_ratio > 1.15 and predicted_class not in ('B2', 'C', 'Normal'))
     modifier_m2 = bool(predicted_class == 'B3' or metrics.get('modifier_m2', False))
 
     modifiers: list[str] = []
     if modifier_m1:
-        modifiers.append('M1: Nghi ngờ tổn thương dải căng sau trên CT (ISP ratio nằm trong vùng nghi ngờ 1.15-1.45)')
+        modifiers.append('M1: Nghi ngờ tổn thương dải căng sau trên CT (ISP ratio > 1.15)')
     if modifier_m2:
         modifiers.append('M2: Cột sống cứng khớp / Bệnh lý DISH đi kèm')
 
