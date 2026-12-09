@@ -695,6 +695,82 @@ class TestAOSpineFusion(unittest.TestCase):
         self.assertGreaterEqual(top_b3['concept_probs']['p_ant_tb'], 0.65)
         self.assertEqual(top_b3['predicted_class'], 'B3')
 
+    def test_phase54_burst_vs_b2_consensus_and_true_b2_preservation(self):
+        """Phase 5.4: A4 burst with high ISP (without CNN/Proto B2) stays non-B2 + M1; true B2 stays B2."""
+        # 1a. Burst A4 with 1.5mm mask widening (dp=4.77, isp=2.04 < 2.15), proto=A3, dl_tb=0.35
+        a4_burst = {
+            'level': 'L1', 'q_seg': 1.0, 'relative_collapse_ratio': 0.52,
+            'ha_hp_ratio': 1.50, 'hm_hp_ratio': 1.40, 'delta_posterior_mm': 4.77,
+            'isp_ratio': 2.04, 'translation_mm': 1.62,
+        }
+        dl_a4 = {'p_pw': 0.78, 'p_ep2': 0.53, 'p_post_tb': 0.35, 'p_ant_tb': 0.01, 'p_trans': 0.13, 'p_fracture': 0.81}
+        proto_a3 = {'is_anomaly': True, 'p_anomaly': 0.51, 'predicted_class': 'A3', 'class_probabilities': {'A3': 0.25, 'A4': 0.23, 'B2': 0.16}}
+        res_a4 = fuse_and_classify_spine([a4_burst], [dl_a4], dl_model_trained=True, prototype_results_list=[proto_a3])
+        top_a4 = res_a4['ranked_vertebrae'][0]
+        self.assertEqual(top_a4['predicted_class'], 'A4')
+        self.assertTrue(top_a4['modifier_m1'])
+        self.assertLessEqual(top_a4['concept_probs']['p_post_tb'], 0.25)
+
+        # 1b. Collapsed A4 with small delta_pw (dp=0.0, rel_coll=0.74, isp=1.47), proto=A4 -> suppressed from B2
+        a4_collapsed_small_dp = {
+            'level': 'L1', 'q_seg': 1.0, 'relative_collapse_ratio': 0.74,
+            'ha_hp_ratio': 0.93, 'hm_hp_ratio': 0.93, 'delta_posterior_mm': 0.0,
+            'isp_ratio': 1.47, 'translation_mm': 0.18,
+        }
+        dl_low_tb = {'p_pw': 0.29, 'p_ep2': 0.19, 'p_post_tb': 0.25, 'p_ant_tb': 0.01, 'p_trans': 0.11, 'p_fracture': 0.31}
+        proto_a4 = {'is_anomaly': True, 'p_anomaly': 0.96, 'predicted_class': 'A4', 'class_probabilities': {'A4': 0.30, 'A3': 0.26, 'B2': 0.28}}
+        res_col = fuse_and_classify_spine([a4_collapsed_small_dp], [dl_low_tb], dl_model_trained=True, prototype_results_list=[proto_a4])
+        top_col = res_col['ranked_vertebrae'][0]
+        self.assertNotEqual(top_col['predicted_class'], 'B2')
+        self.assertLessEqual(top_col['concept_probs']['p_post_tb'], 0.25)
+
+        # 2a. True B2 with proto=B2 and margin >= 0.06 (dp=4.11, isp=1.53) -> B2
+        b2_proto = {
+            'level': 'L1', 'q_seg': 0.89, 'relative_collapse_ratio': 0.67,
+            'ha_hp_ratio': 0.71, 'hm_hp_ratio': 0.71, 'delta_posterior_mm': 4.11,
+            'isp_ratio': 1.53, 'translation_mm': 0.87,
+        }
+        dl_b2 = {'p_pw': 0.85, 'p_ep2': 0.63, 'p_post_tb': 0.46, 'p_ant_tb': 0.01, 'p_trans': 0.22, 'p_fracture': 0.88}
+        proto_true_b2 = {'is_anomaly': True, 'p_anomaly': 0.88, 'predicted_class': 'B2', 'class_probabilities': {'B2': 0.32, 'A4': 0.24, 'A3': 0.19}}
+        res_b2_1 = fuse_and_classify_spine([b2_proto], [dl_b2], dl_model_trained=True, prototype_results_list=[proto_true_b2])
+        self.assertEqual(res_b2_1['ranked_vertebrae'][0]['predicted_class'], 'B2')
+
+        # 2b. True B2 with extreme widening (isp=2.68 >= 2.15) even if proto=A3 -> B2
+        b2_extreme = {
+            'level': 'L2', 'q_seg': 1.0, 'relative_collapse_ratio': 0.18,
+            'ha_hp_ratio': 0.79, 'hm_hp_ratio': 0.58, 'delta_posterior_mm': 3.95,
+            'isp_ratio': 2.68, 'translation_mm': 1.67,
+        }
+        res_b2_2 = fuse_and_classify_spine([b2_extreme], [dl_b2], dl_model_trained=True, prototype_results_list=[proto_a3])
+        self.assertEqual(res_b2_2['ranked_vertebrae'][0]['predicted_class'], 'B2')
+
+    def test_phase54_mid_thoracic_borderline_guard(self):
+        """Phase 5.4: T5-T9 borderline metrics stay Normal while severe thoracic fractures stay A3/A4."""
+        # 1. Borderline T9 with single-endplate 3mm noise (rel_coll=0.84, hm_hp=0.75, dp=1.98, proto=A1 p_anom=0.53)
+        t9_border = {
+            'level': 'T9', 'q_seg': 1.0, 'relative_collapse_ratio': 0.839,
+            'ha_hp_ratio': 0.898, 'hm_hp_ratio': 0.746,
+            'upper_endplate_deformity_mm': 3.93, 'lower_endplate_deformity_mm': 0.0,
+            'delta_posterior_mm': 1.98, 'isp_ratio': 0.916, 'translation_mm': 0.0,
+        }
+        proto_t9 = {'is_anomaly': True, 'p_anomaly': 0.5266, 'predicted_class': 'A1', 'class_probabilities': {'A1': 0.16, 'A3': 0.12}}
+        res_t9 = fuse_and_classify_spine([t9_border], [None], dl_model_trained=True, prototype_results_list=[proto_t9])
+        top_t9 = res_t9['ranked_vertebrae'][0]
+        self.assertEqual(top_t9['predicted_class'], 'Normal')
+        self.assertLessEqual(top_t9['concept_probs']['p_pw'], 0.25)
+        self.assertLessEqual(top_t9['concept_probs']['p_fracture'], 0.35)
+        self.assertTrue(any('Mid-Thoracic Regional Borderline Guard' in g for g in top_t9['fusion_diagnostics']['triggered_guards']))
+
+        # 2. Severe mid-thoracic burst fracture (rel_coll=0.55, dp=3.2) is NOT suppressed
+        t7_burst = {
+            'level': 'T7', 'q_seg': 0.90, 'relative_collapse_ratio': 0.55,
+            'ha_hp_ratio': 0.75, 'hm_hp_ratio': 0.72,
+            'upper_endplate_deformity_mm': 2.8, 'lower_endplate_deformity_mm': 2.5,
+            'delta_posterior_mm': 3.2, 'isp_ratio': 1.05, 'translation_mm': 0.5,
+        }
+        res_t7 = fuse_and_classify_spine([t7_burst], [None], dl_model_trained=True, prototype_results_list=[proto_t9])
+        self.assertIn(res_t7['ranked_vertebrae'][0]['predicted_class'], ('A3', 'A4'))
+
 
 if __name__ == '__main__':
     unittest.main()

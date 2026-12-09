@@ -213,9 +213,18 @@ def fuse_vertebra_concept_probabilities(
     p_a3 = float(proto_probs.get('A3', 0.0))
     p_a4 = float(proto_probs.get('A4', 0.0))
     b2_margin = p_b2 - max(p_a3, p_a4)
+    is_clear_burst_body = (
+        delta_pw >= pw_floor_mm
+        or (rel_coll < 0.78 and delta_pw >= min(2.0, pw_thresh))
+    )
     if prototype_result is not None and p_anom >= 0.55 and not is_classic_a1_wedge:
-        if delta_pw >= pw_floor_mm and isp_ratio < 1.30:
-            is_proto_b2 = (b2_margin >= 0.15) and (dl_tb >= 0.55)
+        if is_clear_burst_body and isp_ratio < 1.85:
+            if isp_ratio < 1.30:
+                is_proto_b2 = (b2_margin >= 0.15) and (dl_tb >= 0.55)
+            else:
+                is_proto_b2 = (b2_margin >= 0.12) or (
+                    proto_cls == 'B2' and (dl_tb >= 0.50 or b2_margin >= 0.06)
+                )
         else:
             is_proto_b2 = (b2_margin >= 0.12) or (
                 proto_cls == 'B2' and (isp_ratio >= 1.30 or dl_tb >= 0.55)
@@ -280,6 +289,13 @@ def fuse_vertebra_concept_probabilities(
         and (0.80 <= ha_hp <= 1.35)
         and (0.80 <= hm_hp <= 1.35)
     )
+    cond_regional_morph_normal = (
+        has_morph_evidence
+        and rel_coll >= 0.82
+        and (0.78 <= ha_hp <= 1.35)
+        and (0.78 <= hm_hp <= 1.35)
+        and delta_pw <= 2.3
+    )
     cond_proto_normal = (
         prototype_result is not None
         and (not bool(prototype_result.get('is_anomaly', False)))
@@ -310,7 +326,7 @@ def fuse_vertebra_concept_probabilities(
     is_regional_normal = (
         cfg['ai_mode'] == 'regional_2pillar'
         and not dl_probs_used
-        and cond_morph_normal
+        and cond_regional_morph_normal
         and cond_proto_normal
         and cond_no_extreme
     )
@@ -358,6 +374,10 @@ def fuse_vertebra_concept_probabilities(
             and trans_mm < 2.5
             and disc_deg < 10.0
         )
+        is_burst_or_collapsed = (
+            delta_pw >= min(2.0, pw_thresh)
+            or rel_coll < 0.78
+        )
         if regional_unconfirmed_intact:
             if isp_ratio >= 2.10:
                 s_post_tb = max(s_post_tb, 0.65)
@@ -382,18 +402,18 @@ def fuse_vertebra_concept_probabilities(
                     triggered_guards.append(
                         f"Distraction Floor Guard (intact body + multimodal, isp_ratio={isp_ratio:.2f}: S_post_tb and S_frac floored to 0.65)"
                     )
-        elif (delta_pw >= min(2.0, pw_thresh) or (rel_coll < 0.72 and dl_pw_val >= 0.85)) and prototype_result is not None:
-            # Principle 2: Separate clear burst fracture (A1/A3/A4) from true B2 tension band disruption
-            if isp_ratio >= 1.65 or is_proto_b2:
+        elif is_burst_or_collapsed and prototype_result is not None:
+            # Principle 2: Separate burst/collapsed vertebral body (A3/A4) from true B2 tension band disruption
+            if is_proto_b2 or (isp_ratio >= 1.45 and is_true_dl_distraction) or isp_ratio >= 2.15:
                 s_post_tb = max(s_post_tb, 0.65)
                 s_frac = max(s_frac, 0.65)
                 triggered_guards.append(
                     f"Distraction Floor Guard (isp_ratio={isp_ratio:.2f}: S_post_tb and S_frac floored to 0.65)"
                 )
-            elif proto_cls in ('A1', 'A3', 'A4'):
+            elif s_post_tb > 0.25:
                 s_post_tb = min(s_post_tb, 0.25)
                 triggered_guards.append(
-                    f"Burst vs B2 Consensus Guard (proto={proto_cls}, delta_pw={delta_pw:.1f}mm, isp_ratio={isp_ratio:.2f} < 1.65: S_post_tb <= 0.25)"
+                    f"Burst vs B2 Consensus Guard (proto={proto_cls or 'none'}, delta_pw={delta_pw:.1f}mm, rel_coll={rel_coll:.2f}, isp_ratio={isp_ratio:.2f} < 2.15: S_post_tb <= 0.25)"
                 )
         elif isp_ratio >= 1.45 or (isp_ratio >= 1.35 and is_true_dl_distraction):
             s_post_tb = max(s_post_tb, 0.65)
@@ -514,6 +534,39 @@ def fuse_vertebra_concept_probabilities(
             triggered_guards.append(
                 f"Prototype Burst Support (p_anomaly={p_anom:.2f}, delta_pw={delta_pw:.1f}mm)"
             )
+
+    # Guard 9: Mid-Thoracic Regional Borderline Guard (T5-T9 without CNN)
+    is_mid_thoracic_borderline = (
+        (not is_normal_consensus)
+        and bool(cfg.get('mid_thoracic_border_guard', False))
+        and cfg['ai_mode'] == 'regional_2pillar'
+        and (not dl_probs_used)
+        and has_morph_evidence
+        and rel_coll >= 0.82
+        and (0.80 <= ha_hp <= 1.35)
+        and delta_pw <= 2.3
+        and trans_mm < effective_trans_thresh
+        and isp_ratio < 1.55
+        and not (proto_cls in ('A3', 'A4') and p_anom >= 0.75)
+        and (
+            ((0.78 <= hm_hp <= 1.35) and max(up_def, lo_def) < 2.5)
+            or (
+                (0.72 <= hm_hp <= 1.35)
+                and min(up_def, lo_def) < 1.0
+                and max(up_def, lo_def) < 4.5
+                and (
+                    prototype_result is None
+                    or (p_anom < 0.65 and proto_cls not in ('A3', 'A4', 'B2', 'C'))
+                )
+            )
+        )
+    )
+    if is_mid_thoracic_borderline:
+        s_pw = min(s_pw, 0.25)
+        s_frac = min(s_frac, 0.35)
+        triggered_guards.append(
+            f"Mid-Thoracic Regional Borderline Guard (level={level_str}, rel_coll={rel_coll:.2f}, ha={ha_hp:.2f}, hm={hm_hp:.2f}, delta_pw={delta_pw:.1f}mm: S_pw <= 0.25, S_frac <= 0.35)"
+        )
 
     fused_probs = {
         'p_pw': float(round(float(np.clip(s_pw, 0.01, 0.99)), 4)),

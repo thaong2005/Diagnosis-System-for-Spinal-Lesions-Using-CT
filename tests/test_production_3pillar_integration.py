@@ -866,6 +866,74 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
         self.assertEqual(s_c3.aospine['fusion_diagnostics'].get('prototype_result'), {})
         self.assertEqual(s_t8.aospine['fusion_diagnostics'].get('prototype_result', {}).get('reference_level'), 'T8')
 
+    def test_phase54_refine_15mm_timeout_fallback_and_existing_masks_only(self):
+        """Phase 5.4: 1.5mm refinement timeout falls back to --fast mask; existing_masks_only skips unsegmented cases."""
+        import subprocess
+        import SimpleITK as sitk
+        from unittest.mock import patch
+        from spinal_ct.localization import LEVELS
+        from scripts.run_batch_diagnosis import run_batch_diagnosis
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            raw_root = tmp / 'raw'
+            out_root = tmp / 'output'
+            (raw_root / 'A4' / 'pat has mask').mkdir(parents=True)
+            (raw_root / 'A4' / 'pat no mask').mkdir(parents=True)
+
+            csv_path = raw_root / 'data ngay 27.09.2026.csv'
+            csv_path.write_text(
+                'STT,Tên,Năm sinh,Đốt gãy,ID,phân loại,kèm theo\n'
+                '1,pat has mask,1980,L1,SYN_HAS_MASK,A4,\n'
+                '2,pat no mask,1981,L1,SYN_NO_MASK,A4,\n',
+                encoding='utf-8',
+            )
+
+            vol = np.full((90, 80, 60), -200.0, dtype=np.float32)
+            lbl = np.zeros((90, 80, 60), dtype=np.uint8)
+            for z0, lvl_name in [(62, 'T12'), (38, 'L1'), (14, 'L2')]:
+                lid = LEVELS.index(lvl_name) + 1
+                vol[z0:z0 + 16, 15:35, 20:40] = 400.0
+                lbl[z0:z0 + 16, 15:35, 20:40] = lid
+                vol[z0 + 4:z0 + 12, 46:60, 27:33] = 350.0
+                lbl[z0 + 4:z0 + 12, 46:60, 27:33] = lid
+            ct_img = sitk.GetImageFromArray(vol)
+            lbl_img = sitk.GetImageFromArray(lbl)
+
+            fast_dir = out_root / 'pat_has_mask' / 'dinh_vi_cot_song' / 'run_fast_test'
+            fast_dir.mkdir(parents=True)
+            sitk.WriteImage(lbl_img, str(fast_dir / 'vertebrae.nii.gz'))
+
+            fake_ser = {'uid': '1.2.3.4', 'slices': 60, 'kernel': 'BONEPLUS', 'axial': True}
+
+            with patch('scripts.run_batch_diagnosis.ROOT', tmp), \
+                 patch('scripts.run_batch_diagnosis.select_best_series', return_value=fake_ser), \
+                 patch('scripts.run_batch_diagnosis.load_ct', return_value=ct_img), \
+                 patch('scripts.run_batch_diagnosis._read_series_patient_identity', return_value=('SYN_HAS_MASK', '1980')), \
+                 patch('scripts.run_batch_diagnosis.detect_broken_spine_mask', return_value=['L1: q_seg=0.20 < 0.40']), \
+                 patch('scripts.run_batch_diagnosis.subprocess.run', side_effect=subprocess.TimeoutExpired(cmd='ts', timeout=900)):
+                # Create fake .venv-model/Scripts/TotalSegmentator.exe at tmp
+                ts_path = tmp / '.venv-model' / 'Scripts' / 'TotalSegmentator.exe'
+                ts_path.parent.mkdir(parents=True)
+                ts_path.write_text('dummy', encoding='utf-8')
+
+                summary = run_batch_diagnosis(
+                    force=True,
+                    oof=False,
+                    raw_root=raw_root,
+                    output_root=out_root,
+                    auto_refine_broken_mask=True,
+                    existing_masks_only=True,
+                )
+
+            self.assertEqual(summary['total_cases'], 1)
+            self.assertEqual(summary['success_count'], 1)
+            self.assertEqual(summary['failure_count'], 0)
+            diag = summary['results'][0]['diagnosis']
+            self.assertFalse(diag['mask_refined_15mm'])
+            self.assertIn('TimeoutExpired', diag['mask_refine_fallback_reason'])
+            self.assertFalse((out_root / 'pat_no_mask').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
