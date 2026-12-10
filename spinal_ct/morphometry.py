@@ -684,6 +684,7 @@ def measure_posterior_wall_retropulsion(
     search_depth_mm: float = 6.0,
     max_gap_mm: float = 2.5,
     safety_margin_mm: float = 2.0,
+    relative_collapse_ratio: float | None = None,
 ) -> dict:
     """Measure retropulsion of posterior wall / bone fragments into the spinal canal.
 
@@ -797,11 +798,16 @@ def measure_posterior_wall_retropulsion(
             x_top_body = c_top * sx
             x_bot_body = c_bot * sx
 
+            y_curr_lo = min(float(curr_pi[1]), float(curr_ps[1]))
+            y_curr_hi = max(float(curr_pi[1]), float(curr_ps[1]))
             # Ensure canal line reference does not sit inside body mask cortical corners
+            # and keep (x, y) geometrically consistent with the current vertebra when clamping.
             if p_ref_upper[0] < x_top_body:
                 p_ref_upper[0] = x_top_body
+                p_ref_upper[1] = min(p_ref_upper[1], y_curr_hi)
             if p_ref_lower[0] < x_bot_body:
                 p_ref_lower[0] = x_bot_body
+                p_ref_lower[1] = max(p_ref_lower[1], y_curr_lo)
 
     x1, y1 = p_ref_lower
     x2, y2 = p_ref_upper
@@ -934,7 +940,9 @@ def measure_posterior_wall_retropulsion(
         r_span = max(1, r_end - r_start)
         para_r_start = max(r_start, int(np.floor(r_start + 0.25 * r_span)))
         para_r_end = min(r_end, int(np.ceil(r_start + 0.55 * r_span)) + 1)
-        if min(ha_hp_curr, hm_hp_curr) < 0.82:
+        if min(ha_hp_curr, hm_hp_curr) < 0.82 or (
+            relative_collapse_ratio is not None and relative_collapse_ratio < 0.76
+        ):
             para_cap = None
         else:
             para_cap = max(float(delta_mid), float(dp_mask) if dp_mask is not None else 0.0)
@@ -2068,7 +2076,16 @@ class BodySession:
                 self.spinous_tip = find_spinous_process_tip(self.posterior_arch_mask, self.plane.spacing_xy_mm, level=self.level)
 
     def _ensure_retropulsion(self, *, force: bool = False, upper_vert_pi: tuple[float, float] | None = None, lower_vert_ps: tuple[float, float] | None = None):
-        if self.retropulsion is not None and not force:
+        has_adj_now = bool(self.adjacent_sessions) and (
+            len(self.adjacent_sessions) > 1 if isinstance(self.adjacent_sessions, (dict, list, tuple)) else True
+        )
+        needs_adj_upgrade = (
+            self.retropulsion is not None
+            and self.retropulsion is getattr(self, '_retropulsion_auto_obj', None)
+            and getattr(self, '_retropulsion_used_adjacent', None) is False
+            and has_adj_now
+        )
+        if self.retropulsion is not None and not force and not needs_adj_upgrade:
             return
         if str(self.level).upper() in ANATOMICAL_REFERENCE_LEVELS or len(self.landmarks) != 6:
             self.retropulsion = {
@@ -2080,33 +2097,76 @@ class BodySession:
                 'retropulsed_pixel_count': 0,
                 'retropulsed_bone_mask': np.zeros(self.ct.shape, bool),
             }
+            self._retropulsion_used_adjacent = bool(has_adj_now)
+            self._retropulsion_auto_obj = self.retropulsion
             return
+        sup_s = None
+        inf_s = None
+        if self.adjacent_sessions:
+            if self.level in LEVELS:
+                idx = LEVELS.index(self.level)
+                sup_lvl = LEVELS[idx - 1] if idx > 0 else None
+                inf_lvl = LEVELS[idx + 1] if idx < len(LEVELS) - 1 else None
+                if isinstance(self.adjacent_sessions, dict):
+                    sup_s = self.adjacent_sessions.get(sup_lvl)
+                    inf_s = self.adjacent_sessions.get(inf_lvl)
+                else:
+                    sup_s = next((s for s in self.adjacent_sessions if getattr(s, 'level', None) == sup_lvl), None)
+                    inf_s = next((s for s in self.adjacent_sessions if getattr(s, 'level', None) == inf_lvl), None)
         if upper_vert_pi is None or lower_vert_ps is None:
-            if self.adjacent_sessions:
-                if self.level in LEVELS:
-                    idx = LEVELS.index(self.level)
-                    sup_lvl = LEVELS[idx - 1] if idx > 0 else None
-                    inf_lvl = LEVELS[idx + 1] if idx < len(LEVELS) - 1 else None
-                    if isinstance(self.adjacent_sessions, dict):
-                        sup_s = self.adjacent_sessions.get(sup_lvl)
-                        inf_s = self.adjacent_sessions.get(inf_lvl)
+            if sup_s and getattr(sup_s, 'landmarks', None) and len(sup_s.landmarks) == 6:
+                if str(getattr(sup_s, 'level', '')).upper() not in ANATOMICAL_REFERENCE_LEVELS and not is_vertebra_fov_truncated(sup_s):
+                    pt = sup_s.landmarks[5]
+                    if getattr(sup_s, 'plane', None) and getattr(self, 'plane', None):
+                        upper_vert_pi = tuple(project_point_between_planes(pt, sup_s.plane, self.plane))
                     else:
-                        sup_s = next((s for s in self.adjacent_sessions if getattr(s, 'level', None) == sup_lvl), None)
-                        inf_s = next((s for s in self.adjacent_sessions if getattr(s, 'level', None) == inf_lvl), None)
-                    if sup_s and getattr(sup_s, 'landmarks', None) and len(sup_s.landmarks) == 6:
-                        if str(getattr(sup_s, 'level', '')).upper() not in ANATOMICAL_REFERENCE_LEVELS and not is_vertebra_fov_truncated(sup_s):
-                            pt = sup_s.landmarks[5]
-                            if getattr(sup_s, 'plane', None) and getattr(self, 'plane', None):
-                                upper_vert_pi = tuple(project_point_between_planes(pt, sup_s.plane, self.plane))
-                            else:
-                                upper_vert_pi = tuple(pt)
-                    if inf_s and getattr(inf_s, 'landmarks', None) and len(inf_s.landmarks) == 6:
-                        if str(getattr(inf_s, 'level', '')).upper() not in ('C1', 'C2') and not is_vertebra_fov_truncated(inf_s):
-                            pt = inf_s.landmarks[4]
-                            if getattr(inf_s, 'plane', None) and getattr(self, 'plane', None):
-                                lower_vert_ps = tuple(project_point_between_planes(pt, inf_s.plane, self.plane))
-                            else:
-                                lower_vert_ps = tuple(pt)
+                        upper_vert_pi = tuple(pt)
+            if inf_s and getattr(inf_s, 'landmarks', None) and len(inf_s.landmarks) == 6:
+                if str(getattr(inf_s, 'level', '')).upper() not in ('C1', 'C2') and not is_vertebra_fov_truncated(inf_s):
+                    pt = inf_s.landmarks[4]
+                    if getattr(inf_s, 'plane', None) and getattr(self, 'plane', None):
+                        lower_vert_ps = tuple(project_point_between_planes(pt, inf_s.plane, self.plane))
+                    else:
+                        lower_vert_ps = tuple(pt)
+
+        rel_coll_local: float | None = None
+        adj_avg_heights: list[float] = []
+        for adj_s in (sup_s, inf_s):
+            if (
+                adj_s is not None
+                and getattr(adj_s, 'landmarks', None)
+                and len(adj_s.landmarks) == 6
+                and getattr(adj_s, 'plane', None) is not None
+                and str(getattr(adj_s, 'level', '')).upper() not in ANATOMICAL_REFERENCE_LEVELS
+                and not is_vertebra_fov_truncated(adj_s)
+            ):
+                try:
+                    ah = measure_heights(adj_s.landmarks, adj_s.plane)
+                except ValueError:
+                    continue
+                adj_avg = (
+                    float(ah.get('anterior_mm', 0.0))
+                    + float(ah.get('middle_mm', 0.0))
+                    + float(ah.get('posterior_mm', 0.0))
+                ) / 3.0
+                if adj_avg > 1e-3:
+                    adj_avg_heights.append(adj_avg)
+        ch: dict | None = None
+        if adj_avg_heights and getattr(self, 'plane', None) is not None:
+            try:
+                ch = measure_heights(self.landmarks, self.plane)
+            except ValueError:
+                ch = None
+            if ch is not None:
+                curr_avg = (
+                    float(ch.get('anterior_mm', 0.0))
+                    + float(ch.get('middle_mm', 0.0))
+                    + float(ch.get('posterior_mm', 0.0))
+                ) / 3.0
+                ref_avg = float(np.mean(adj_avg_heights))
+                if ref_avg > 1e-3:
+                    rel_coll_local = curr_avg / ref_avg
+
         cfg_retro = get_region_biomech_config(self.level)
         self.retropulsion = measure_posterior_wall_retropulsion(
             self.ct, self.plane.spacing_xy_mm, self.landmarks,
@@ -2115,42 +2175,54 @@ class BodySession:
             body_mask=self.mask,
             parasagittal_slices=self.parasagittal_slices,
             canal_depth_mm=cfg_retro['canal_depth_mm'],
+            relative_collapse_ratio=rel_coll_local,
         )
         if len(self.landmarks) == 6:
-            h = measure_heights(self.landmarks, self.plane)
-            ha_hp = float(h.get('anterior_posterior_ratio', 1.0))
-            hm_hp = float(h.get('middle_posterior_ratio', 1.0))
-            up_d, lo_d = compute_endplate_deformities(self.landmarks, body_mask=self.mask, spacing_mm=self.plane.spacing_xy_mm)
-            ep_noise_thresh_retro = 2.0
-            if cfg_retro['ai_mode'] == 'regional_2pillar' and min(ha_hp, hm_hp) >= 0.84:
-                ep_noise_thresh_retro = 3.2
-            is_intact_body = (
-                ha_hp >= 0.80 and hm_hp >= 0.80
-                and up_d < ep_noise_thresh_retro and lo_d < ep_noise_thresh_retro
-            )
-            # Cervicothoracic (C3-T9) posterior-corner rib-head/kyphotic beveling makes Hp short (hm_hp >= 1.25)
-            # without central burst crush, producing phantom posterior-wall convexity behind PS/PI.
-            is_regional_bevel_artifact = (
-                cfg_retro['ai_mode'] == 'regional_2pillar'
-                and ha_hp >= 0.75
-                and hm_hp >= 1.25
-            )
-            # L4-L5 lumbosacral hinge protection: prevent beveled L5-S1 inferior edge from false PW boost
-            is_intact_lumbar_hinge = (
-                self.level in ('L4', 'L5')
-                and ha_hp >= 0.80
-                and hm_hp >= 0.85
-                and up_d < 2.5
-                and lo_d < 2.5
-            )
-            if is_intact_body or is_regional_bevel_artifact or is_intact_lumbar_hinge:
-                if self.retropulsion:
-                    self.retropulsion['delta_posterior_mm'] = 0.0
-                    self.retropulsion['canal_encroachment_ratio'] = 0.0
+            if ch is None:
+                try:
+                    ch = measure_heights(self.landmarks, self.plane)
+                except ValueError:
+                    ch = None
+            if ch is not None:
+                h = ch
+                ha_hp = float(h.get('anterior_posterior_ratio', 1.0))
+                hm_hp = float(h.get('middle_posterior_ratio', 1.0))
+                up_d, lo_d = compute_endplate_deformities(self.landmarks, body_mask=self.mask, spacing_mm=self.plane.spacing_xy_mm)
+                ep_noise_thresh_retro = 2.0
+                if cfg_retro['ai_mode'] == 'regional_2pillar' and min(ha_hp, hm_hp) >= 0.84:
+                    ep_noise_thresh_retro = 3.2
+                is_collapsed_vs_adjacent = (rel_coll_local is not None and rel_coll_local < 0.76)
+                is_intact_body = (
+                    not is_collapsed_vs_adjacent
+                    and ha_hp >= 0.80 and hm_hp >= 0.80
+                    and up_d < ep_noise_thresh_retro and lo_d < ep_noise_thresh_retro
+                )
+                # Cervicothoracic (C3-T9) posterior-corner rib-head/kyphotic beveling makes Hp short (hm_hp >= 1.25)
+                # without central burst crush, producing phantom posterior-wall convexity behind PS/PI.
+                is_regional_bevel_artifact = (
+                    cfg_retro['ai_mode'] == 'regional_2pillar'
+                    and ha_hp >= 0.75
+                    and hm_hp >= 1.25
+                )
+                # L4-L5 lumbosacral hinge protection: prevent beveled L5-S1 inferior edge from false PW boost
+                is_intact_lumbar_hinge = (
+                    not is_collapsed_vs_adjacent
+                    and self.level in ('L4', 'L5')
+                    and ha_hp >= 0.80
+                    and hm_hp >= 0.85
+                    and up_d < 2.5
+                    and lo_d < 2.5
+                )
+                if is_intact_body or is_regional_bevel_artifact or is_intact_lumbar_hinge:
+                    if self.retropulsion:
+                        self.retropulsion['delta_posterior_mm'] = 0.0
+                        self.retropulsion['canal_encroachment_ratio'] = 0.0
         if str(self.level).upper() in ANATOMICAL_REFERENCE_LEVELS or is_vertebra_fov_truncated(self):
             if self.retropulsion:
                 self.retropulsion['delta_posterior_mm'] = 0.0
                 self.retropulsion['canal_encroachment_ratio'] = 0.0
+        self._retropulsion_used_adjacent = bool(has_adj_now)
+        self._retropulsion_auto_obj = self.retropulsion
 
     def recompute_aospine_classification(
         self,

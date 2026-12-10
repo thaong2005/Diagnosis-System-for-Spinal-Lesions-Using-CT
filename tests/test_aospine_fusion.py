@@ -771,6 +771,89 @@ class TestAOSpineFusion(unittest.TestCase):
         res_t7 = fuse_and_classify_spine([t7_burst], [None], dl_model_trained=True, prototype_results_list=[proto_t9])
         self.assertIn(res_t7['ranked_vertebrae'][0]['predicted_class'], ('A3', 'A4'))
 
+    def test_phase55_severe_collapse_without_mid_pw_triggers_burst_collapse_guard(self):
+        """Phase 5.5: severe symmetric collapse (rel_coll < 0.65) suppresses false Type C when dl_trans_low."""
+        collapsed_a4 = {
+            'level': 'L1', 'q_seg': 1.0, 'relative_collapse_ratio': 0.586,
+            'ha_hp_ratio': 0.818, 'hm_hp_ratio': 0.818, 'delta_posterior_mm': 0.0,
+            'isp_ratio': 1.05, 'translation_mm': 4.86,
+        }
+        dl_a4 = {'p_pw': 0.78, 'p_ep2': 0.55, 'p_post_tb': 0.32, 'p_ant_tb': 0.01, 'p_trans': 0.10, 'p_fracture': 0.85}
+        proto_a4 = {'is_anomaly': True, 'p_anomaly': 0.88, 'predicted_class': 'A4', 'class_probabilities': {'A4': 0.50, 'A3': 0.25}}
+        res = fuse_and_classify_spine([collapsed_a4], [dl_a4], dl_model_trained=True, prototype_results_list=[proto_a4])
+        top1 = res['ranked_vertebrae'][0]
+        self.assertNotEqual(top1['predicted_class'], 'C')
+        self.assertLessEqual(top1['concept_probs']['p_trans'], 0.45)
+        self.assertTrue(any('Burst Collapse Guard' in g for g in top1['fusion_diagnostics']['triggered_guards']))
+
+        # Intact-body Type C dislocation still stays Type C
+        true_c = {
+            'level': 'T12', 'q_seg': 0.90, 'relative_collapse_ratio': 0.98,
+            'ha_hp_ratio': 0.95, 'hm_hp_ratio': 0.95, 'delta_posterior_mm': 1.5,
+            'isp_ratio': 1.10, 'translation_mm': 6.0,
+        }
+        res_c = fuse_and_classify_spine([true_c], [dl_a4], dl_model_trained=True, prototype_results_list=[proto_a4])
+        self.assertEqual(res_c['ranked_vertebrae'][0]['predicted_class'], 'C')
+
+    def test_phase55c_strong_visual_normal_guards_lumbar_slip(self):
+        """Phase 5.5c: intact L4/L5 with 7.8mm slip, p_anom=0.43 (is_anomaly=False) and all CNN < 0.15 stays Normal."""
+        for lvl in ('L4', 'L5'):
+            slip = {
+                'level': lvl, 'q_seg': 1.0, 'relative_collapse_ratio': 0.98,
+                'ha_hp_ratio': 0.95, 'hm_hp_ratio': 1.02, 'delta_posterior_mm': 0.0,
+                'isp_ratio': 1.0, 'translation_mm': 7.84,
+            }
+            dl_low = {'p_pw': 0.05, 'p_ep2': 0.05, 'p_post_tb': 0.09, 'p_ant_tb': 0.01, 'p_trans': 0.07, 'p_fracture': 0.08}
+            proto_norm = {'is_anomaly': False, 'p_anomaly': 0.43, 'predicted_class': 'Normal', 'class_probabilities': {'Normal': 0.90}}
+            res = fuse_and_classify_spine([slip], [dl_low], dl_model_trained=True, prototype_results_list=[proto_norm])
+            top1 = res['ranked_vertebrae'][0]
+            self.assertEqual(top1['predicted_class'], 'Normal')
+            self.assertTrue(any('Multimodal Normal Consensus' in g for g in top1['fusion_diagnostics']['triggered_guards']))
+
+    def test_phase55c_clear_burst_blocks_noisy_proto_b2_margin(self):
+        """Phase 5.5c: clear burst with dominant dl_pw and noisy B2 margin (<0.05) stays A3/A4; margin >= 0.05 stays B2."""
+        burst = {
+            'level': 'L1', 'q_seg': 1.0, 'relative_collapse_ratio': 0.58,
+            'ha_hp_ratio': 0.50, 'hm_hp_ratio': 0.82, 'delta_posterior_mm': 3.05,
+            'isp_ratio': 1.48, 'translation_mm': 0.82,
+        }
+        dl_burst = {'p_pw': 0.96, 'p_ep2': 0.78, 'p_post_tb': 0.65, 'p_ant_tb': 0.01, 'p_trans': 0.32, 'p_fracture': 0.96}
+        proto_noisy_b2 = {
+            'is_anomaly': True, 'p_anomaly': 0.75, 'predicted_class': 'B2',
+            'class_probabilities': {'A3': 0.31, 'A4': 0.23, 'B2': 0.34, 'C': 0.05},
+        }
+        res_noisy = fuse_and_classify_spine([burst], [dl_burst], dl_model_trained=True, prototype_results_list=[proto_noisy_b2])
+        self.assertIn(res_noisy['ranked_vertebrae'][0]['predicted_class'], ('A3', 'A4'))
+
+        # Even with delta_pw=1.46 (below pw_thresh) + severe collapse rel_coll=0.64 + dl_pw=0.88, noisy B2 margin is blocked
+        burst_low_dp = {
+            'level': 'L1', 'q_seg': 1.0, 'relative_collapse_ratio': 0.64,
+            'ha_hp_ratio': 0.60, 'hm_hp_ratio': 0.78, 'delta_posterior_mm': 1.46,
+            'isp_ratio': 1.42, 'translation_mm': 2.8,
+        }
+        dl_low_dp = {'p_pw': 0.88, 'p_ep2': 0.75, 'p_post_tb': 0.63, 'p_ant_tb': 0.01, 'p_trans': 0.24, 'p_fracture': 0.90}
+        res_low_dp = fuse_and_classify_spine([burst_low_dp], [dl_low_dp], dl_model_trained=True, prototype_results_list=[proto_noisy_b2])
+        self.assertNotEqual(res_low_dp['ranked_vertebrae'][0]['predicted_class'], 'B2')
+
+        proto_real_b2 = {
+            'is_anomaly': True, 'p_anomaly': 0.95, 'predicted_class': 'B2',
+            'class_probabilities': {'A3': 0.21, 'A4': 0.23, 'B2': 0.287, 'C': 0.05},
+        }
+        res_real = fuse_and_classify_spine([burst], [dl_burst], dl_model_trained=True, prototype_results_list=[proto_real_b2])
+        self.assertEqual(res_real['ranked_vertebrae'][0]['predicted_class'], 'B2')
+
+    def test_phase55c_severe_collapse_type_c_with_high_dl_trans_stays_c(self):
+        """Phase 5.5c: severe collapse with borderline translation [3.8, 5.3) and dl_trans >= 0.50 remains Type C."""
+        sev_c = {
+            'level': 'T12', 'q_seg': 1.0, 'relative_collapse_ratio': 0.55,
+            'ha_hp_ratio': 0.75, 'hm_hp_ratio': 0.78, 'delta_posterior_mm': 2.5,
+            'isp_ratio': 1.20, 'translation_mm': 4.6,
+        }
+        dl_c = {'p_pw': 0.80, 'p_ep2': 0.65, 'p_post_tb': 0.50, 'p_ant_tb': 0.01, 'p_trans': 0.60, 'p_fracture': 0.90}
+        proto_c = {'is_anomaly': True, 'p_anomaly': 0.92, 'predicted_class': 'C', 'class_probabilities': {'C': 0.55, 'A4': 0.25}}
+        res = fuse_and_classify_spine([sev_c], [dl_c], dl_model_trained=True, prototype_results_list=[proto_c])
+        self.assertEqual(res['ranked_vertebrae'][0]['predicted_class'], 'C')
+
 
 if __name__ == '__main__':
     unittest.main()

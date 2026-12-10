@@ -519,7 +519,10 @@ def extract_real_aospine_rois(
         mask_files: list[Path] = []
         for cd in cand_dirs:
             mask_files.extend(list(cd.glob('dinh_vi_cot_song/**/vertebrae.nii.gz')))
-        mask_files.sort(key=lambda p: (p.stat().st_mtime, p.stat().st_size), reverse=True)
+        mask_files.sort(
+            key=lambda p: (1 if '1.5mm' in str(p).lower() else 0, p.stat().st_mtime, p.stat().st_size),
+            reverse=True,
+        )
 
         for mf in mask_files:
             try:

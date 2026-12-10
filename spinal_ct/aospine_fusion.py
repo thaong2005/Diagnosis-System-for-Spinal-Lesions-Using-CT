@@ -209,6 +209,8 @@ def fuse_vertebra_concept_probabilities(
         )
 
     dl_tb = dl_probs_used.get('p_post_tb', 0.0) if dl_probs_used else 0.0
+    dl_pw_val = dl_probs_used.get('p_pw', 0.0) if dl_probs_used else 0.0
+    is_true_dl_distraction = (dl_tb >= 0.55) and not (dl_pw_val >= 0.80 and (dl_pw_val - dl_tb) >= 0.15)
     p_b2 = float(proto_probs.get('B2', 0.0))
     p_a3 = float(proto_probs.get('A3', 0.0))
     p_a4 = float(proto_probs.get('A4', 0.0))
@@ -216,6 +218,7 @@ def fuse_vertebra_concept_probabilities(
     is_clear_burst_body = (
         delta_pw >= pw_floor_mm
         or (rel_coll < 0.78 and delta_pw >= min(2.0, pw_thresh))
+        or (rel_coll < 0.72 and dl_pw_val >= 0.75)
     )
     if prototype_result is not None and p_anom >= 0.55 and not is_classic_a1_wedge:
         if is_clear_burst_body and isp_ratio < 1.85:
@@ -223,7 +226,7 @@ def fuse_vertebra_concept_probabilities(
                 is_proto_b2 = (b2_margin >= 0.15) and (dl_tb >= 0.55)
             else:
                 is_proto_b2 = (b2_margin >= 0.12) or (
-                    proto_cls == 'B2' and (dl_tb >= 0.50 or b2_margin >= 0.06)
+                    proto_cls == 'B2' and (is_true_dl_distraction or b2_margin >= 0.05)
                 )
         else:
             is_proto_b2 = (b2_margin >= 0.12) or (
@@ -239,7 +242,11 @@ def fuse_vertebra_concept_probabilities(
     disc_ratio_thresh = cfg['disc_opening_thresh']
 
     # Guard 4 pre-thresholds (burst collapse vs lower lumbar slip vs dislocation)
-    is_burst_collapse = (rel_coll < 0.78 and delta_pw >= max(1.9, pw_floor_mm - 0.3))
+    is_burst_collapse = (
+        (rel_coll < 0.78 and delta_pw >= max(1.9, pw_floor_mm - 0.3))
+        or (rel_coll < 0.65)
+        or (rel_coll < 0.68 and (ha_hp < 0.80 or hm_hp < 0.75))
+    )
     dl_trans_val = dl_probs_used.get('p_trans', 0.5) if dl_probs_used else 0.5
     dl_trans_low = (dl_trans_val < 0.50) if dl_probs_used else False
     dl_trans_high = (dl_trans_val >= 0.65) if dl_probs_used else False
@@ -311,12 +318,23 @@ def fuse_vertebra_concept_probabilities(
     strong_visual_normal = (
         prototype_result is not None
         and (not bool(prototype_result.get('is_anomaly', False)))
-        and p_anom < 0.40
         and bool(dl_probs_used)
-        and dl_probs_used.get('p_fracture', 1.0) < 0.25
-        and dl_probs_used.get('p_pw', 1.0) < 0.25
-        and dl_probs_used.get('p_post_tb', 1.0) < 0.25
-        and dl_probs_used.get('p_trans', 1.0) < 0.25
+        and (
+            (
+                p_anom < 0.40
+                and dl_probs_used.get('p_fracture', 1.0) < 0.25
+                and dl_probs_used.get('p_pw', 1.0) < 0.25
+                and dl_probs_used.get('p_post_tb', 1.0) < 0.25
+                and dl_probs_used.get('p_trans', 1.0) < 0.25
+            )
+            or (
+                p_anom < 0.48
+                and dl_probs_used.get('p_fracture', 1.0) < 0.15
+                and dl_probs_used.get('p_pw', 1.0) < 0.15
+                and dl_probs_used.get('p_post_tb', 1.0) < 0.15
+                and dl_probs_used.get('p_trans', 1.0) < 0.15
+            )
+        )
     )
     normal_trans_cap = (effective_trans_thresh + 3.5) if strong_visual_normal else effective_trans_thresh
     cond_no_extreme = (trans_mm < normal_trans_cap and isp_ratio < 1.55)
@@ -333,7 +351,6 @@ def fuse_vertebra_concept_probabilities(
     is_normal_consensus = (is_multimodal_normal or is_regional_normal)
 
     # Guard 1: Intact Wall Guard (Rescues pure A1 from CNN false alarms)
-    dl_pw_val = dl_probs_used.get('p_pw', 0.0) if dl_probs_used else 0.0
     severe_visual_burst = (
         (not is_classic_a1_wedge)
         and (rel_coll < 0.72)
@@ -357,7 +374,6 @@ def fuse_vertebra_concept_probabilities(
         )
 
     # Guard 3: Distraction Floor Guard (Interspinous widening B2 vs Burst A3/A4 vs Classic A1 Wedge / Intact Neighbor)
-    is_true_dl_distraction = (dl_tb >= 0.55) and not (dl_pw_val >= 0.80 and (dl_pw_val - dl_tb) >= 0.15)
     intact_for_distraction = (
         has_morph_evidence and is_body_intact and delta_pw < pw_thresh and p_rule['p_fracture'] < 0.20
     )
