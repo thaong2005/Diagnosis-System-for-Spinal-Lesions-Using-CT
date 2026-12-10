@@ -769,8 +769,9 @@ def run_batch_diagnosis(
                 pass
 
         # Identify existing segmentation mask: prioritize direct vertebrae.nii.gz over consensus
-        v_masks = sorted(out_dvcs.glob('**/vertebrae.nii.gz'), key=lambda p: p.stat().st_mtime, reverse=True)
-        c_masks = sorted(out_dvcs.glob('**/consensus.nii.gz'), key=lambda p: p.stat().st_mtime, reverse=True)
+        mask_sort_key = lambda p: (1 if '1.5mm' in str(p).lower() else 0, p.stat().st_mtime, p.stat().st_size)
+        v_masks = sorted(out_dvcs.glob('**/vertebrae.nii.gz'), key=mask_sort_key, reverse=True)
+        c_masks = sorted(out_dvcs.glob('**/consensus.nii.gz'), key=mask_sort_key, reverse=True)
         best_mask = v_masks[0] if v_masks else (c_masks[0] if c_masks else None)
 
         selected_series = None

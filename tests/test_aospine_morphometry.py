@@ -15,6 +15,7 @@ from spinal_ct.morphometry import (
     auto_detect_landmarks,
     BodyAutoParams,
     BodySession,
+    SpineSession,
     project_point_between_planes,
 )
 from spinal_ct.body_region import BodyPlane
@@ -978,6 +979,120 @@ class TestAOSpineMorphometry(unittest.TestCase):
             parasagittal_slices=[para_ct],
         )
         self.assertGreaterEqual(ret_deformed['delta_posterior_mm'], 4.0)
+
+    def test_phase55_parasagittal_retropulsion_unlock_on_symmetric_collapse(self):
+        """Phase 5.5: symmetric collapse (rel_coll < 0.76) unlocks eccentric +/-4mm retropulsion even when ha_hp/hm_hp >= 0.82."""
+        shape = (80, 100)
+        ct_mid = np.full(shape, 50.0, dtype=np.float32)
+        body_mask = np.zeros(shape, dtype=bool)
+        body_mask[22:58, 15:46] = True
+        ct_mid[body_mask] = 400.0
+
+        para_ct = ct_mid.copy()
+        para_ct[33:39, 46:52] = 450.0
+
+        lm_sym = [[15.0, 58.0], [15.0, 22.0], [30.0, 58.0], [30.0, 22.0], [45.0, 58.0], [45.0, 22.0]]
+        ret_collapsed = measure_posterior_wall_retropulsion(
+            ct_mid, (1.0, 1.0), lm_sym,
+            body_mask=body_mask,
+            parasagittal_slices=[para_ct],
+            relative_collapse_ratio=0.60,
+        )
+        self.assertGreaterEqual(ret_collapsed['delta_posterior_mm'], 4.0)
+
+        ret_normal = measure_posterior_wall_retropulsion(
+            ct_mid, (1.0, 1.0), lm_sym,
+            body_mask=body_mask,
+            parasagittal_slices=[para_ct],
+            relative_collapse_ratio=0.98,
+        )
+        self.assertLess(ret_normal['delta_posterior_mm'], 1.5)
+
+    def test_phase55c_parasagittal_unlock_threshold_076_and_adjacent_clamp(self):
+        """Phase 5.5c: rel_coll < 0.76 unlocks parasagittal (>= 0.76 stays capped) and adjacent clamp keeps y consistent."""
+        shape = (80, 100)
+        ct_mid = np.full(shape, 50.0, dtype=np.float32)
+        body_mask = np.zeros(shape, dtype=bool)
+        body_mask[22:58, 15:46] = True
+        ct_mid[body_mask] = 400.0
+
+        para_ct = ct_mid.copy()
+        para_ct[33:39, 46:52] = 450.0
+        lm_sym = [[15.0, 58.0], [15.0, 22.0], [30.0, 58.0], [30.0, 22.0], [45.0, 58.0], [45.0, 22.0]]
+
+        ret_074 = measure_posterior_wall_retropulsion(
+            ct_mid, (1.0, 1.0), lm_sym,
+            body_mask=body_mask, parasagittal_slices=[para_ct], relative_collapse_ratio=0.74,
+        )
+        self.assertGreaterEqual(ret_074['delta_posterior_mm'], 4.0)
+
+        ret_079 = measure_posterior_wall_retropulsion(
+            ct_mid, (1.0, 1.0), lm_sym,
+            body_mask=body_mask, parasagittal_slices=[para_ct], relative_collapse_ratio=0.79,
+        )
+        self.assertLess(ret_079['delta_posterior_mm'], 1.5)
+
+        # Asymmetric adjacent corners: upper sits anterior (x=35 < x_top_body=45) while lower sits posterior (x=46).
+        # Clamping p_ref_upper must also clamp y to curr_pi..curr_ps so the canal line is not skewed.
+        ret_adj_clamped = measure_posterior_wall_retropulsion(
+            ct_mid, (1.0, 1.0), lm_sym,
+            upper_vert_pi=(35.0, 72.0), lower_vert_ps=(46.0, 8.0),
+            body_mask=body_mask, parasagittal_slices=[para_ct], relative_collapse_ratio=0.70,
+        )
+        pts = ret_adj_clamped['canal_line_points']
+        self.assertAlmostEqual(pts[1][1], 60.0, delta=0.5)
+        self.assertAlmostEqual(pts[1][0], 44.96, delta=0.5)
+        self.assertGreaterEqual(ret_adj_clamped['delta_posterior_mm'], 4.0)
+
+    def test_phase55c_spine_session_adjacent_rel_coll_local_propagation(self):
+        """Phase 5.5c: SpineSession.add_session upgrades L1 retropulsion with rel_coll_local and handles invalid adj landmarks."""
+        shape = (80, 100)
+        valid = np.ones(shape, dtype=bool)
+        ct_tall = np.full(shape, 50.0, dtype=np.float32)
+        mask_tall = np.zeros(shape, dtype=bool)
+        mask_tall[15:65, 15:46] = True
+        ct_tall[mask_tall] = 400.0
+        lm_tall = [[15.0, 65.0], [15.0, 15.0], [30.0, 65.0], [30.0, 15.0], [45.0, 65.0], [45.0, 15.0]]
+
+        ct_coll = np.full(shape, 50.0, dtype=np.float32)
+        mask_coll = np.zeros(shape, dtype=bool)
+        mask_coll[25:55, 15:46] = True
+        ct_coll[mask_coll] = 400.0
+        lm_coll = [[15.0, 55.0], [15.0, 25.0], [30.0, 55.0], [30.0, 25.0], [45.0, 55.0], [45.0, 25.0]]
+        para_coll = ct_coll.copy()
+        para_coll[35:41, 46:52] = 450.0
+
+        p_t12 = BodyPlane((0.0, 0.0, 120.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0), (100, 80))
+        p_l1 = BodyPlane((0.0, 0.0, 90.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0), (100, 80))
+        p_l2 = BodyPlane((0.0, 0.0, 60.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0), (100, 80))
+
+        s_t12 = BodySession('p1', 'T12', 'Baseline', p_t12, ct_tall, valid, mask_tall)
+        s_t12.landmarks = lm_tall
+        s_t12.mask = mask_tall
+
+        s_l1 = BodySession('p1', 'L1', 'Baseline', p_l1, ct_coll, valid, mask_coll, parasagittal_slices=[para_coll])
+        s_l1.landmarks = lm_coll
+        s_l1.mask = mask_coll
+        s_l1._ensure_retropulsion()
+        self.assertEqual(s_l1.retropulsion['reference_mode'], 'current_vertebra_fallback')
+        self.assertLess(s_l1.retropulsion['delta_posterior_mm'], 1.5)
+
+        s_l2 = BodySession('p1', 'L2', 'Baseline', p_l2, ct_tall, valid, mask_tall)
+        s_l2.landmarks = lm_tall
+        s_l2.mask = mask_tall
+
+        spine = SpineSession(patient_id='p1')
+        spine.add_session(s_t12)
+        spine.add_session(s_l1)
+        spine.add_session(s_l2)
+        s_l1._ensure_retropulsion()
+        self.assertEqual(s_l1.retropulsion['reference_mode'], 'adjacent_vertebrae')
+        self.assertGreaterEqual(s_l1.retropulsion['delta_posterior_mm'], 4.0)
+
+        # Invalid landmarks on adjacent vertebra must not raise ValueError
+        s_l2.landmarks = [[15.0, 65.0], None, [30.0, 65.0], [30.0, 15.0], [45.0, 65.0], [45.0, 15.0]]
+        s_l1._ensure_retropulsion(force=True)
+        self.assertIsNotNone(s_l1.retropulsion)
 
 
 if __name__ == '__main__':
