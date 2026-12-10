@@ -57,6 +57,7 @@ def _fake_diagnosis_result(level: str = 'L1', pred_class: str = 'A1') -> dict:
         'secondary_subtype': None,
         'confidence': 0.88,
         'lesion_severity_score': 0.42,
+        'localization_score': 0.48,
         'is_indeterminate': False,
         'modifiers': [],
         'clinical_rationale_vi': f'{level} - Xẹp lún bờ trước nhẹ, tường sau nguyên vẹn ({pred_class}).',
@@ -87,6 +88,7 @@ def _fake_diagnosis_result(level: str = 'L1', pred_class: str = 'A1') -> dict:
             'primary_aospine_class': pred_class,
             'confidence': 0.88,
             'severity_score': 0.42,
+            'localization_score': 0.48,
             'secondary_subtype': None,
             'top2_levels': [level],
             'has_surgical_instability': pred_class in ('C', 'B3', 'B2', 'A4'),
@@ -1096,6 +1098,54 @@ class WebBackendTests(unittest.TestCase):
 
                 synced_diag = client.get(f'/api/jobs/{job_id}/result').json()
                 self.assertEqual(synced_diag['top1_level'], 'T5')
+
+    def test_job_result_exposes_localization_score_and_legacy_fallback(self):
+        """GET /api/jobs/{job_id}/result returns localization_score and falls back cleanly for legacy payloads."""
+        settings = self._make_settings()
+        app = create_app(settings)
+        with (
+            patch('web.backend.main.get_aospine_inference_engine', return_value=None),
+            patch('web.backend.main.get_aospine_prototype_bank', return_value=None),
+            TestClient(app) as client,
+        ):
+            # 1. Modern payload with explicit distinct localization_score (0.48) vs severity_score (0.42)
+            job_new = settings.storage_dir / 'job_loc_new'
+            job_new.mkdir(parents=True, exist_ok=True)
+            diag_new = _fake_diagnosis_result()
+            diag_new.update({'job_id': 'job_loc_new', 'top1_level': 'L1', 'top1_class': 'A1', 'top1_confidence': 0.88})
+            (job_new / 'diagnosis_result.json').write_text(json.dumps(diag_new), encoding='utf-8')
+            app.state.job_store.create_job('job_loc_new')
+            app.state.job_store.update_job(
+                'job_loc_new', status='completed', progress_pct=100,
+                result_path=str(job_new / 'diagnosis_result.json'),
+            )
+
+            res_new = client.get('/api/jobs/job_loc_new/result')
+            self.assertEqual(res_new.status_code, 200)
+            body_new = res_new.json()
+            self.assertAlmostEqual(body_new['patient_summary']['localization_score'], 0.48)
+            self.assertAlmostEqual(body_new['patient_summary']['severity_score'], 0.42)
+            self.assertAlmostEqual(body_new['ranked_vertebrae'][0]['localization_score'], 0.48)
+
+            # 2. Legacy payload missing localization_score -> fallback to lesion_severity_score / severity_score
+            job_old = settings.storage_dir / 'job_loc_old'
+            job_old.mkdir(parents=True, exist_ok=True)
+            diag_old = _fake_diagnosis_result()
+            diag_old['ranked_vertebrae'][0].pop('localization_score', None)
+            diag_old['patient_summary'].pop('localization_score', None)
+            diag_old.update({'job_id': 'job_loc_old', 'top1_level': 'L1', 'top1_class': 'A1', 'top1_confidence': 0.88})
+            (job_old / 'diagnosis_result.json').write_text(json.dumps(diag_old), encoding='utf-8')
+            app.state.job_store.create_job('job_loc_old')
+            app.state.job_store.update_job(
+                'job_loc_old', status='completed', progress_pct=100,
+                result_path=str(job_old / 'diagnosis_result.json'),
+            )
+
+            res_old = client.get('/api/jobs/job_loc_old/result')
+            self.assertEqual(res_old.status_code, 200)
+            body_old = res_old.json()
+            self.assertAlmostEqual(body_old['patient_summary']['localization_score'], 0.42)
+            self.assertAlmostEqual(body_old['ranked_vertebrae'][0]['localization_score'], 0.42)
 
 
 if __name__ == '__main__':

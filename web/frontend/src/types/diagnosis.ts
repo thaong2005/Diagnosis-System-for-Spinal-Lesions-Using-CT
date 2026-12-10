@@ -142,6 +142,7 @@ export interface VertebraResult {
   secondary_subtype?: string | null;
   confidence: number;
   lesion_severity_score: number;
+  localization_score?: number | null;
   is_indeterminate?: boolean;
   is_out_of_aospine_scope?: boolean;
   ai_mode?: 'full_3pillar' | 'regional_2pillar' | 'anatomical_reference' | string;
@@ -158,6 +159,7 @@ export interface PatientSummary {
   primary_aospine_class: string;
   confidence: number;
   severity_score: number;
+  localization_score?: number | null;
   secondary_subtype?: string | null;
   top2_levels?: string[];
   has_surgical_instability: boolean;
@@ -249,6 +251,7 @@ export interface BodyLevelSummary {
   reviewed: boolean;
   has_landmarks: boolean;
   severity_score: number;
+  localization_score?: number | null;
   is_target_aospine: boolean;
   ai_mode?: 'full_3pillar' | 'regional_2pillar' | 'anatomical_reference' | string;
   doctor_confirmed_class?: string | null;

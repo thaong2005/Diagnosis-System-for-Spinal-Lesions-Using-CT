@@ -22,6 +22,18 @@ export function formatDecimal(val: number | undefined | null, digits = 2): strin
   });
 }
 
+export function formatScoreWithFallback(
+  primary: number | undefined | null,
+  fallback: number | undefined | null,
+  digits = 3,
+): string {
+  const isValid = (v: number | undefined | null): v is number =>
+    typeof v === 'number' && !Number.isNaN(v) && Number.isFinite(v);
+  if (isValid(primary)) return formatDecimal(primary, digits);
+  if (isValid(fallback)) return formatDecimal(fallback, digits);
+  return 'N/A';
+}
+
 export type SpineRegion =
   | 'upper_cervical'
   | 'subaxial_cervical'
