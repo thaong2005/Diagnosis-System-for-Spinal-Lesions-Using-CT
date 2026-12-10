@@ -734,6 +734,32 @@ def read_mpr_slice_gzip(
     return gz_bytes, headers
 
 
+def ensure_localization_scores(payload: dict[str, Any]) -> dict[str, Any]:
+    """Ensure ranked_vertebrae and patient_summary expose localization_score (with legacy fallback)."""
+    if not isinstance(payload, dict):
+        return payload
+
+    ranked = payload.get('ranked_vertebrae')
+    if isinstance(ranked, list):
+        for entry in ranked:
+            if isinstance(entry, dict) and entry.get('localization_score') is None:
+                entry['localization_score'] = float(entry.get('lesion_severity_score') or 0.0)
+
+    summary = payload.get('patient_summary')
+    if isinstance(summary, dict) and summary.get('localization_score') is None:
+        top1_loc = (
+            ranked[0].get('localization_score')
+            if isinstance(ranked, list) and ranked and isinstance(ranked[0], dict)
+            else None
+        )
+        if top1_loc is not None:
+            summary['localization_score'] = float(top1_loc)
+        else:
+            summary['localization_score'] = float(summary.get('severity_score') or 0.0)
+
+    return payload
+
+
 def _export_web_patient_report(payload: dict[str, Any], job_dir: Path) -> tuple[Path, Path]:
     """Export patient report and inline mpr_preview.png as base64 data URI for standalone HTML viewing."""
     md_path, html_path = export_patient_report(payload, job_dir)
@@ -918,6 +944,7 @@ def run_diagnosis_job(
             'created_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         }
 
+        ensure_localization_scores(diag_payload)
         diag_file = job_dir / 'diagnosis_result.json'
         _write_json_atomic(diag_file, diag_payload)
         _export_web_patient_report(diag_payload, job_dir)
@@ -994,6 +1021,7 @@ def confirm_job_diagnosis(
         else None
     )
 
+    ensure_localization_scores(payload)
     _write_json_atomic(diag_file, payload)
     _export_web_patient_report(payload, Path(job_dir))
     return payload

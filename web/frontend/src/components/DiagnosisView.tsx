@@ -17,6 +17,7 @@ import {
   formatAiMode,
   formatDecimal,
   formatInteger,
+  formatScoreWithFallback,
   formatSegmentationMode,
   getMetricTone,
   getToneClasses,
@@ -393,7 +394,7 @@ export function DiagnosisView({
             </p>
           </div>
 
-          <div className="grid grid-cols-3 gap-2.5 shrink-0">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 shrink-0">
             <div className="rounded-lg bg-white/90 border border-slate-200 px-3 py-2 text-center">
               <div className="text-[11px] text-slate-500">Độ tin cậy AI</div>
               <div className="text-base font-bold text-slate-900">
@@ -401,7 +402,16 @@ export function DiagnosisView({
               </div>
             </div>
             <div
-              title="Thang điểm mức độ tổn thương tổng hợp từ 0.00 đến 1.00"
+              title="Điểm ưu tiên xác định vị trí đốt gãy để xếp hạng #1"
+              className="rounded-lg bg-white/90 border border-cyan-200 px-3 py-2 text-center cursor-help"
+            >
+              <div className="text-[11px] text-cyan-700 font-medium">Điểm định vị</div>
+              <div className="text-base font-bold font-mono text-cyan-900">
+                {formatScoreWithFallback(summary?.localization_score, summary?.severity_score, 3)}
+              </div>
+            </div>
+            <div
+              title="Mức độ nặng theo phân loại AO Spine"
               className="rounded-lg bg-white/90 border border-slate-200 px-3 py-2 text-center cursor-help"
             >
               <div className="text-[11px] text-slate-500">Mức nặng</div>
@@ -507,8 +517,11 @@ export function DiagnosisView({
                         <div className="text-xs font-semibold text-slate-800">
                           {fmtPct(v.confidence)}
                         </div>
-                        <div className="text-[11px] font-mono text-slate-500">
-                          Sev {fmtNum(v.lesion_severity_score, 3)}
+                        <div
+                          title="Điểm định vị xếp hạng #1 (Loc) · Mức độ nặng AO Spine (Sev)"
+                          className="text-[11px] font-mono text-slate-500 whitespace-nowrap"
+                        >
+                          Loc {formatScoreWithFallback(v.localization_score, v.lesion_severity_score, 3)} · Sev {fmtNum(v.lesion_severity_score, 3)}
                           {vMeta ? ` · ${(vMeta.volume_mm3 / 1000).toFixed(1)} cm³` : ''}
                         </div>
                       </div>
@@ -639,6 +652,18 @@ export function DiagnosisView({
                     </span>
                     <span className="rounded-lg bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
                       Tin cậy {fmtPct(selectedVertebra.confidence)}
+                    </span>
+                    <span
+                      title="Điểm ưu tiên xác định vị trí đốt gãy để xếp hạng #1"
+                      className="rounded-lg bg-cyan-50 border border-cyan-200 px-2.5 py-1 text-xs font-mono font-semibold text-cyan-800 cursor-help"
+                    >
+                      Định vị {formatScoreWithFallback(selectedVertebra.localization_score, selectedVertebra.lesion_severity_score, 3)}
+                    </span>
+                    <span
+                      title="Mức độ nặng theo phân loại AO Spine"
+                      className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-mono font-semibold text-slate-700 cursor-help"
+                    >
+                      Mức nặng {fmtNum(selectedVertebra.lesion_severity_score, 3)}
                     </span>
                     <button
                       type="button"

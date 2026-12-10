@@ -40,6 +40,7 @@ from web.backend.job_store import JobStore
 from web.backend.pipeline import (
     JobProcessRegistry,
     confirm_job_diagnosis,
+    ensure_localization_scores,
     inspect_upload_series,
     list_demo_samples,
     read_mpr_metadata,
@@ -642,7 +643,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         diag_path = Path(job['result_path']) if job.get('result_path') else (st.storage_dir / job_id / 'diagnosis_result.json')
         if not diag_path.is_file():
             raise HTTPException(status_code=404, detail='Diagnosis result file not found.')
-        return json.loads(diag_path.read_text(encoding='utf-8'))
+        return ensure_localization_scores(json.loads(diag_path.read_text(encoding='utf-8')))
 
     @protected.get('/api/jobs/{job_id}/mpr/metadata')
     def get_mpr_metadata(job_id: str, request: Request) -> dict[str, Any]:

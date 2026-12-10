@@ -47,6 +47,7 @@ from spinal_ct.review import ct_fingerprint
 from web.backend.pipeline import (
     _export_web_patient_report,
     _write_json_atomic,
+    ensure_localization_scores,
     normalize_aospine_class,
 )
 
@@ -368,6 +369,7 @@ def _sync_diagnosis_result_file(job_dir: Path, state: _CachedSpineState) -> dict
         payload['patient_summary'] = summary
         payload['ranked_vertebrae'] = ranked
 
+    ensure_localization_scores(payload)
     _write_json_atomic(diag_file, payload)
     _export_web_patient_report(payload, job_dir)
     return payload
@@ -443,13 +445,19 @@ def _serialize_session_payload(state: _CachedSpineState, sess: BodySession) -> d
             'reviewed': bool(s.reviewed),
             'has_landmarks': len(s.landmarks) == 6,
             'severity_score': float(aosp.get('lesion_severity_score', 0.0)),
+            'localization_score': float(aosp.get('localization_score', aosp.get('lesion_severity_score', 0.0))),
             'is_target_aospine': s.level in AOSPINE_CLASSIFIABLE_LEVELS,
             'ai_mode': ai_mode,
             'doctor_confirmed_class': getattr(s, 'doctor_confirmed_class', None),
         })
 
     aospine_out = dict(sess.aospine) if sess.aospine else None
+    if aospine_out is not None and aospine_out.get('localization_score') is None:
+        aospine_out['localization_score'] = float(aospine_out.get('lesion_severity_score') or 0.0)
     sx, sy = float(sess.plane.spacing_xy_mm[0]), float(sess.plane.spacing_xy_mm[1])
+    summary_out = dict(state.spine.patient_summary or {})
+    if summary_out.get('localization_score') is None:
+        summary_out['localization_score'] = float(summary_out.get('severity_score') or 0.0)
     return {
         'job_id': state.job_dir.name,
         'level': sess.level,
@@ -471,7 +479,7 @@ def _serialize_session_payload(state: _CachedSpineState, sess: BodySession) -> d
         'features': features,
         'retropulsion': retropulsion,
         'aospine': aospine_out,
-        'patient_summary': dict(state.spine.patient_summary or {}),
+        'patient_summary': summary_out,
         'sampling_config': dict(sess.sampling_config or {'samples': 100_000, 'seed': 42}),
         'candidates': sess.candidates,
         'available_levels': available_levels,
