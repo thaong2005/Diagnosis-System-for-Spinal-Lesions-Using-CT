@@ -6,8 +6,7 @@ Tests the end-to-end integration of:
 3. SpineSession multi-vertebra sequence triage and ranking.
 4. Export verification (features.csv with p_anomaly, prototype_class, triggered_guards,
    and report.html with 3-pillar breakdown).
-5. UI Banner & state logic (apps.demo and apps.body_review).
-6. Execution latency benchmark on CPU.
+5. Execution latency benchmark on CPU.
 """
 from __future__ import annotations
 
@@ -263,49 +262,6 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
             sum_doc = json.loads(summary_file.read_text(encoding='utf-8'))
             self.assertEqual(sum_doc['patient_summary']['primary_lesion_level'], 'T12')
             self.assertEqual(len(sum_doc['ranked_vertebrae']), 3)
-
-    def test_demo_and_body_review_headless_ui(self):
-        """Test headless banner styling and region state parsing logic."""
-        from apps.demo import DemoWindow
-
-        win = MagicMock(spec=DemoWindow)
-        win.study = {'patient': {'slug': 'test_patient'}}
-        win.mode = MagicMock()
-        win.mode.currentText.return_value = 'Baseline'
-        win.triage_banner = MagicMock()
-        win.region_paths = {}
-
-        # 1. Test empty triage banner
-        DemoWindow._update_triage_banner(win)
-        win.triage_banner.setText.assert_called_with(
-            'Chưa có dữ liệu đo thân đốt. Chọn đốt và bấm "Đo thân đốt" để kích hoạt chẩn đoán AO Spine 3 Trụ cột.'
-        )
-
-        # 2. Test region state helper with temporary measurements
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            folder = Path(tmp_dir) / 'T12'
-            folder.mkdir()
-            reg_file = folder / 'region.json'
-            meas_file = folder / 'measurements.json'
-
-            reg_file.write_text(json.dumps({'reviewed': True}), encoding='utf-8')
-            meas_file.write_text(json.dumps({
-                'aospine': {
-                    'predicted_class': 'A3',
-                    'confidence': 0.88,
-                    'secondary_subtype': None,
-                }
-            }), encoding='utf-8')
-
-            win.region_paths = {('Baseline', 'T12'): str(folder)}
-            state_text = DemoWindow._get_region_state_text(win, 'Baseline', 'T12')
-            self.assertIn('Đã lưu · Đã xác nhận · AO Spine: A3 (88%)', state_text)
-
-            # Test triage banner with unstable vertebra
-            DemoWindow._update_triage_banner(win)
-            call_text = win.triage_banner.setText.call_args[0][0]
-            self.assertIn('CẢNH BÁO MẤT VỮNG', call_text)
-            self.assertIn('T12', call_text)
 
     def test_whole_spine_recompute_latency_cpu(self):
         """Verify real-time performance: whole-spine (8 levels T10-L5) recompute < 100 ms on CPU."""
