@@ -326,63 +326,6 @@ class TestEvaluationScriptMetrics(unittest.TestCase):
 class TestAOSpineStateManagementAndMultiLevelIntegration(unittest.TestCase):
     """Test multi-vertebra state persistence, unmeasured handling, and intervertebral metrics."""
 
-    @classmethod
-    def setUpClass(cls):
-        import os
-        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-        from PySide6.QtWidgets import QApplication
-        cls.app = QApplication.instance() or QApplication([])
-
-    def setUp(self):
-        from unittest.mock import patch
-        from PySide6.QtWidgets import QMessageBox
-        prompt = patch('apps.body_review.QMessageBox.question', return_value=QMessageBox.Discard)
-        prompt.start()
-        self.addCleanup(prompt.stop)
-
-    def test_level_switch_preserves_session_state(self):
-        """Switching L1 -> L2 -> L1 retains 100% mask, landmarks, and classification."""
-        import SimpleITK as sitk
-        from apps.body_review import BodyReviewDialog
-        from spinal_ct.body_region import polygon_mask
-
-        z, y, x = np.indices((60, 44, 24))
-        source = sitk.GetImageFromArray((x + 2 * y + 3 * z).astype(np.float32))
-        source.SetSpacing((0.8, 1.2, 1.5))
-        mask = np.zeros((60, 44, 24), np.uint8)
-        mask[5:20, 8:36, 5:19] = 19   # T12
-        mask[22:38, 8:36, 5:19] = 20  # L1
-        mask[40:55, 8:36, 5:19] = 21  # L2
-        labels = sitk.GetImageFromArray(mask)
-        labels.CopyInformation(source)
-
-        dialog = BodyReviewDialog(source, labels, 'test_fp', 'L1', 'Baseline', None)
-        self.assertIn('L1', dialog.available_levels)
-        self.assertIn('L2', dialog.available_levels)
-
-        # Set mask, 6 landmarks, and doctor confirmed A3 on L1
-        m = polygon_mask([[12, 12], [30, 12], [30, 28], [12, 28]], dialog.session.ct.shape, dialog.session.plane.spacing_xy_mm)
-        dialog.session.set_mask(m)
-        dialog.session.set_landmarks([[12, 28], [12, 12], [20, 28], [20, 12], [30, 28], [30, 12]])
-        dialog.session.doctor_confirmed_class = 'A3'
-        dialog.session.approve()
-        dialog.recompute_all_levels()
-
-        # Switch to L2
-        dialog.switch_to_level('L2')
-        self.assertEqual(dialog.level, 'L2')
-
-        # Switch back to L1
-        dialog.switch_to_level('L1')
-        self.assertEqual(dialog.level, 'L1')
-        self.assertEqual(len(dialog.session.landmarks), 6)
-        self.assertTrue(dialog.session.mask.any())
-        self.assertTrue(dialog.session.reviewed)
-        self.assertEqual(dialog.session.doctor_confirmed_class, 'A3')
-        eff_cls = dialog.session.doctor_confirmed_class or dialog.session.aospine.get('predicted_class')
-        self.assertEqual(eff_cls, 'A3')
-        dialog.close()
-
     def test_unmeasured_vertebra_indeterminate(self):
         """Vertebra with < 6 landmarks must return indeterminate state, NOT fake Normal."""
         session = make_dummy_session('L1')

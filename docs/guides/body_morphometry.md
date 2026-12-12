@@ -2,24 +2,21 @@
 
 Công cụ dùng CT và kết quả định vị đã lưu. Các phép đo thực hiện trên một mặt phẳng 2D, với vùng thân đốt do người dùng vẽ và xác nhận. LoG đề xuất tâm/thang đo để tham khảo; cần kiểm chứng hiệu quả trên dữ liệu dự án.
 
-## Sử dụng trong demo
+## Sử dụng trong Web Hybrid Demo (`BodyReviewEditor`)
 
-1. Chạy `start_demo.bat`, mở CT rồi mở/chạy kết quả định vị.
-2. Chọn **Baseline** hoặc **Consensus**, chọn một đốt trong bảng rồi bấm **Đo thân đốt**. Nếu chưa chọn hàng, công cụ dùng hàng đầu tiên theo thứ tự giải phẫu.
-3. Kiểm tra mặt phẳng sagittal ban đầu từ tâm mask toàn đốt. Mở **Điều chỉnh mặt phẳng**, thay dịch chuyển, xoay hoặc nghiêng rồi bấm **Tạo / áp dụng mặt phẳng**. Thay các ô thông số giữ nguyên vùng cũ và tạm khóa chỉnh vùng. Chọn **Giữ mặt phẳng hiện tại** để quay lại; áp dụng mặt phẳng mới có lựa chọn lưu, bỏ thay đổi hoặc hủy. Nếu lưu thất bại thì vùng cũ vẫn được giữ.
-4. Vẽ đường bao thân đốt, gồm phần bên trong đường bao, loại cấu trúc phía sau. Khép đa giác bằng nhấp đúp hoặc chọn lại điểm đầu. Có thể bấm **Tự động tách vùng và đặt 6 mốc** để hệ thống tự động nhận diện thân đốt và đặt mốc trong chưa đầy 0.1 giây; sau đó kiểm tra và tinh chỉnh bằng đa giác hoặc cọ trái/phải nếu cần. Bấm **Ctrl+Z** để hoàn tác. Đường nét đứt xanh là toàn đốt để tham khảo.
-5. Có thể mở **Thử nghiệm LoG** ở cuối cột điều khiển, bấm **Tìm ứng viên blob trong ROI** và chọn B1/B2... làm tâm tham khảo khi vẽ. Vòng tròn chỉ biểu diễn thang đo LoG. Điều chỉnh sigma theo mm và ngưỡng đáp ứng nếu cần; ghi nhận cả trường hợp không tìm được ứng viên.
-6. Mở **Đo chiều cao · 6 mốc tùy chọn**. Để đo chiều cao, bấm **Đặt lại 6 mốc chiều cao**, nhấp lần lượt: trước–trên, trước–dưới, giữa–trên, giữa–dưới, sau–trên, sau–dưới. Chiều cao là khoảng cách Euclid mỗi cặp điểm trong mm. Có thể chọn **Sửa mốc đã chọn** rồi nhấp vị trí mới, không cần đặt lại toàn bộ. Có thể bỏ cả sáu mốc; khi đó các chỉ số chiều cao để trống.
-7. Chọn nhóm tuổi nếu biết, kiểm tra mặt phẳng/mask/mốc rồi tích xác nhận. Bấm **Đo thân đốt**.
-8. Bấm **Lưu** (1-click) để tự động lưu bản đo mới vào thư mục bệnh nhân kèm mã riêng; hoặc bấm **Lưu khác…** để chọn thư mục tùy ý.
+1. Khởi chạy `.\start_web_backend.bat` (hoặc `.\start_web_dev.bat`), tải lên CT mới hoặc chọn ca mẫu đã cấu hình.
+2. Sau khi hoàn tất định vị và phân loại sơ bộ, chọn đốt sống trong bảng xếp hạng và mở trình **Đo & Chỉnh thân đốt** (`BodyReviewEditor`).
+3. Kiểm tra mặt phẳng sagittal ban đầu từ tâm mask toàn đốt. Điều chỉnh dịch chuyển (`offset_mm`), góc xoay (`yaw_deg`) hoặc độ nghiêng (`tilt_deg`) rồi áp dụng mặt phẳng cắt mới (`BodyPlane`).
+4. Tinh chỉnh đường bao thân đốt bằng đa giác hoặc cọ vẽ, hoặc kích hoạt tự động tách thân đốt và đặt 6 mốc `AS..PI`; hệ thống tự động tính lại phân loại AO Spine 3 Trụ cột và cập nhật xếp hạng liên đốt. Đường nét đứt xanh là toàn đốt để tham khảo.
+5. Trong tab nâng cao (`BodyAdvancedTab`), chạy **Tìm ứng viên blob LoG** để tham khảo tâm thân đốt trên thang đo mm (không tự động biến ứng viên LoG thành mask).
+6. Mở **Đo chiều cao · 6 mốc** để kéo chỉnh 6 điểm: trước–trên (`AS`), trước–dưới (`AI`), giữa–trên (`MS`), giữa–dưới (`MI`), sau–trên (`PS`), sau–dưới (`PI`). Chiều cao là khoảng cách Euclid mỗi cặp điểm trong mm; thiếu mốc sẽ đưa đốt về trạng thái chưa đủ 6 mốc.
+7. Chọn nhóm tuổi nếu biết, cấu hình **Monte Carlo diện tích** (`100–10,000,000` điểm và seed), chạy đo thân đốt, kiểm tra kết quả và bấm **Xác nhận** để lưu phiên đo vào `storage/jobs/<job_id>/body_sessions/` (hoặc `data/output/<slug>/do_than_dot/` khi chạy batch CLI).
 
 ## Trạng thái và thao tác nền
 
-- Dòng trạng thái phân biệt chưa kiểm tra, đã xác nhận, có cảnh báo và đã lưu; thay đổi chưa lưu được ghi riêng.
-- Đóng cửa sổ, nhấn Esc hoặc mở vùng khác có lựa chọn lưu / bỏ thay đổi / hủy khi dữ liệu đã sửa. Bản nháp được lưu bằng cùng schema vùng, chưa xác nhận vẫn giữ trạng thái nháp.
-- Đo, tìm LoG và lưu/xuất chạy trong worker. Trong lúc chạy, các điều khiển chỉnh sửa tạm khóa; cửa sổ tiếp tục xử lý sự kiện và hiển thị thời gian đã dùng. Chờ tác vụ hoàn tất trước khi đóng.
-- **Cấu hình MC diện tích** chứa số điểm và seed, thu gọn mặc định. **Ctrl+Z** hoàn tác vùng/mốc; công cụ đang bật hiện ở đầu bảng điều khiển.
-- Khi mở công cụ đo từ demo, bản lưu mới nhất trong `data/output/<slug>/do_than_dot` (và `data/body_measurements`) đúng CT, đốt và nguồn Baseline/Consensus được nạp lại sau kiểm tra toàn vẹn. Có thể mở bản khác bằng nút mở vùng.
+- Trạng thái mỗi đốt phân biệt chưa kiểm tra, đã xác nhận, có cảnh báo và chưa đủ 6 mốc; thay đổi mask, mốc hoặc nhóm tuổi tự động hủy trạng thái xác nhận cũ và tính lại chỉ số liên đốt (`SpineSession`).
+- Tác vụ đo MC diện tích và tìm LoG chạy qua API bất đồng bộ của Web Backend; giao diện khóa nút bấm trong lúc tính toán và hiển thị biểu đồ hội tụ ngay khi hoàn tất.
+- Khi nạp lại phiên đo từ `storage/jobs/` hoặc thư mục kết quả đã lưu, backend đối chiếu `ct_fingerprint` và chữ ký vùng để bảo đảm khớp CT nguồn.
 
 ## Định nghĩa phép đo
 
@@ -62,4 +59,4 @@ Báo cáo ghi tỷ lệ ROI có ứng viên trong ngưỡng so với tâm mask �
 
 ## Phạm vi kiểm chứng
 
-Các test dùng hình tổng hợp để kiểm tra geometry, công thức đo, bảo toàn tỷ lệ, tái lập MC, LoG, lưu/mở lại và luồng giao diện. Chưa có kết quả đối chiếu chuyên gia trên dữ liệu bệnh nhân cho bước tách thân đốt hoặc các phép đo này. Chưa triển khai phân loại tổn thương/AO.
+Các test dùng hình tổng hợp để kiểm tra geometry, công thức đo, bảo toàn tỷ lệ, tái lập MC, LoG, lưu/mở lại và tích hợp 3 Trụ cột AO Spine (`BodySession`/`SpineSession` và Web Backend). Phân loại AO Spine đã được tích hợp và đánh giá đến Pha 5.5c (`N = 52`), giữ nguyên nguyên tắc cần bác sĩ kiểm tra và xác nhận kết quả.

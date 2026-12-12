@@ -5,12 +5,11 @@
 Mã định vị và Monte Carlo đã tích hợp vào repository. Baseline và 2 mẫu nhiễu
 đã chạy trên Windows CPU với `case_053` ngày 24/10/2026. Kết quả có cảnh báo
 T8/T9 chạm biên; việc chạy thành công không xác nhận độ chính xác phân đoạn.
-Demo đã hỗ trợ chạy mô hình, xem overlay và xuất báo cáo. Xem
-[hướng dẫn sử dụng](User_guild.md) và [phạm vi hiện tại](../../README.md#phạm-vi-hiện-tại).
+Xem [hướng dẫn sử dụng Web](web_user_guide.md) và [phạm vi hiện tại](../../README.md#phạm-vi-hiện-tại).
 
 ## 1. Mã đã tích hợp
 
-Mã nằm trong `spinal_ct/`, CLI trong `tools/`, giao diện trong `apps/`,
+Mã nằm trong `spinal_ct/`, CLI trong `tools/`, Web Hybrid Demo trong `web/`,
 test trong `tests/` và hướng dẫn trong `docs/guides/`. Không cần gói ZIP.
 
 ## 2. Cài đặt bằng PowerShell tại thư mục gốc dự án
@@ -20,6 +19,7 @@ bằng executable của môi trường, không cần chạy `Activate.ps1`:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r web\backend\requirements-web.txt
 .\.venv\Scripts\python.exe -m pip check
 ```
 
@@ -87,8 +87,7 @@ có nhiều series. Không dùng tên thư mục phân loại A1/A3/... làm đ�
 
 Mở `levels_mpr.png`, `monte_carlo/consensus_mpr.png` và `prediction.json` trong
 thư mục output. Mask 3D có thể xem bằng trình xem NIfTI như 3D Slicer.
-Giao diện `apps.demo` đã có nút chạy và overlay dự đoán trên ba mặt phẳng.
-Mở bằng `start_demo.bat`; xem [hướng dẫn sử dụng](User_guild.md).
+Để vận hành giao diện Web Hybrid Demo, chạy `.\start_web_backend.bat` (hoặc `.\start_web_dev.bat`); xem [hướng dẫn sử dụng Web](web_user_guide.md).
 
 **Annotation và prediction là hai loại dữ liệu khác nhau:**
 
@@ -96,11 +95,8 @@ Mở bằng `start_demo.bat`; xem [hướng dẫn sử dụng](User_guild.md).
   `draft/reviewed/rejected`, và có thể chứa nhãn tham chiếu.
 - Mask TotalSegmentator là toàn bộ đốt sống, có thể gồm các thành phần phía
   sau; prediction dùng voxel x/y/z và không được coi là ground truth.
-- `apps.annotate_ct.physical_bbox_from_voxel` hiện tính từ index min/max_exclusive;
-  ROI prediction tính biên voxel với offset −0.5. Không so sánh trực tiếp hai
-  physical box trước khi thống nhất quy ước này và mục tiêu giải phẫu.
 - Chưa chuyển prediction thành annotation `reviewed`, chưa tính Dice với ROI
-  thân đốt và chưa tích hợp phân loại AO. Cần chuẩn tham chiếu tương ứng.
+  thân đốt và cần chuẩn tham chiếu tương ứng.
 
 ## Khi chạy ca mới
 

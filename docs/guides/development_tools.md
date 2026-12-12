@@ -1,6 +1,6 @@
 # Công cụ phát triển
 
-Luồng vận hành chính dùng Web Hybrid Demo (`start_web_backend.bat` / `start_web_dev.bat`) hoặc Desktop GUI (`start_demo.bat` mở `apps.demo` và `apps.body_review`). Các công cụ CLI dưới đây phục vụ thao tác dữ liệu, định vị và đánh giá riêng:
+Luồng vận hành chính dùng Web Hybrid Demo (`start_web_backend.bat` / `start_web_dev.bat`). Các công cụ CLI dưới đây phục vụ thao tác dữ liệu, định vị và đánh giá riêng:
 
 | Lệnh `python -m ...` | Mục đích |
 |---|---|

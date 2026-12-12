@@ -46,7 +46,7 @@ Nếu có nhiều series, thêm `--series-uid` để chọn CT phù hợp. Có t
 `--input data/processed/case_demo/ct.nii.gz` nếu đó là volume HU với geometry
 đúng. Thư mục output phải mới; không ghi đè kết quả đã có.
 Cài backend trên máy khác theo [hướng dẫn định vị](vertebral_localization.md).
-Trong demo, mở nhóm **Thử nghiệm nhiễu HU** rồi bật Monte Carlo để cấu hình.
+Tính năng MC nhiễu HU được vận hành qua CLI `tools.localize_vertebrae` như lệnh ở trên.
 
 | Tham số | Ý nghĩa |
 |---|---|
@@ -87,7 +87,7 @@ Chạy `python -m tools.render_localization --help` để dựng ảnh từ kế
 
 Báo cáo schema 2 tham chiếu file label map và `label_id` cho từng đốt;
 `mask_encoding="label_map"`. Trong báo cáo consensus, đường dẫn là
-`monte_carlo/consensus.nii.gz`. Không cần các file mask riêng để mở demo.
+`monte_carlo/consensus.nii.gz`. Không cần các file mask riêng để đọc kết quả tổng hợp.
 
 ## Tối ưu thời gian và đo từng giai đoạn
 
@@ -99,8 +99,8 @@ Báo cáo schema 2 tham chiếu file label map và `label_id` cho từng đốt;
   đồng thuận, bản đồ bất đồng và cách tính thống kê được giữ nguyên.
 - `prediction.json.timings_seconds` ghi đọc CT, fingerprint, chuẩn bị ảnh,
   suy luận/hậu xử lý từng lượt, tổng hợp MC, dựng preview và dọn dữ liệu tạm.
-  Sự kiện `--progress-json` có thời gian khi kết thúc mỗi bước; demo hiện trong
-  tab **Tiến trình**. Tổng thời gian dùng `runtime_seconds`.
+  Sự kiện `--progress-json` xuất thời gian khi kết thúc mỗi bước ra stdout
+  để theo dõi tiến trình theo thời gian thực. Tổng thời gian dùng `runtime_seconds`.
 
 Không mặc định tăng số tiến trình ghi file hoặc chạy song song các mẫu MC để
 tránh nhân bản volume trong RAM trên Windows. Thời gian benchmark phụ thuộc tải

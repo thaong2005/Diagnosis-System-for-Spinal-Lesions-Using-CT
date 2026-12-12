@@ -4,7 +4,7 @@
 >
 > **Dự án:** Development of a Deep Learning-Based Computer-Aided Diagnosis System for Spinal Lesions Using CT  
 > **Repository:** `https://github.com/thaong2005/Diagnosis-System-for-Spinal-Lesions-Using-CT`  
-> **Nền tảng mục tiêu:** Windows 11, Python 3.13, CPU-first Inference ($\le 1.0\text{s}$), PyQt6 GUI (`apps/body_review.py`, `apps/demo.py`)  
+> **Nền tảng mục tiêu:** Windows 11, Python 3.13, CPU-first Inference ($\le 1.0\text{s}$), Web Hybrid Demo (FastAPI + React/Vite/Tailwind)  
 > **Phạm vi giải phẫu & Nhãn:** Đốt sống ngực – thắt lưng (**T10 – L5**); 6 lớp mục tiêu trong tập dữ liệu (**`A1`**, **`A3`**, **`A4`**, **`B2`**, **`B3`**, **`C`**) mở rộng cho toàn bộ cây AO Spine (`Normal`, `A0`, `A2`, `B1` và Modifiers `M1`, `M2`).
 
 ---
@@ -85,7 +85,7 @@ flowchart TD
     L2 --> L3["LỚP 3: LỚP KẾT HỢP LUẬT ĐỘNG (Adaptive Rule Fusion Layer)<br/>1. Dung hợp thuộc tính: S_k = alpha_k * P_DL(k) + (1 - alpha_k) * P_Rule(k)<br/>2. Định tuyến Cây Quyết định Xác suất AO Spine (Ưu tiên C > B > A)<br/>3. Kiểm tra ngưỡng Modifier M1 / M2 & Rejection Flag"]
     DLConcept --> L3
     
-    L3 --> Output["Đầu ra: Xếp hạng Đốt gãy + Nhãn AO Spine (A1, A3, A4, B2, B3, C)<br/>+ Lý giải Lâm sàng + Hiển thị tương tác trên PyQt6 GUI"]
+    L3 --> Output["Đầu ra: Xếp hạng Đốt gãy + Nhãn AO Spine (A1, A3, A4, B2, B3, C)<br/>+ Lý giải Lâm sàng + Hiển thị tương tác trên Web Hybrid Demo"]
 ```
 
 ### 4.1. Chiến lược Phân rã Thuộc tính (Giải quyết triệt để bài toán $n=1$)
