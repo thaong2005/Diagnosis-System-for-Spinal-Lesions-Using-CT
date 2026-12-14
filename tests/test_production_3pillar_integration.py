@@ -666,6 +666,9 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
             self.assertEqual(summary['unlabeled_cases_count'], 0)
             self.assertEqual(summary['skipped_unlabeled_oof'], ['A4/a lal'])
             self.assertEqual(summary['failure_count'], 0)
+            self.assertIsNone(summary['classification_7class_with_controls'])
+            self.assertIsNone(summary['lesion_detection']['specificity'])
+            self.assertIn('non_a1_intervention', summary['surgical_instability_triage'])
             fold_by_slug = {r['slug']: r['diagnosis']['oof_fold_id'] for r in summary['results']}
             self.assertEqual(fold_by_slug, {'pat_alpha': 0, 'pat_beta': 1})
             self.assertIsNone(morph._INFERENCE_ENGINE)
@@ -889,6 +892,114 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
             self.assertFalse(diag['mask_refined_15mm'])
             self.assertIn('TimeoutExpired', diag['mask_refine_fallback_reason'])
             self.assertFalse((out_root / 'pat_no_mask').exists())
+
+    def test_stage1_metrics_cleaning_and_edge_cases(self):
+        """Stage 1: verify macro_f1, excluded_from_cm, non_a1_intervention, strict/joint loc, 7-class controls, and region breakdown."""
+        from scripts.run_batch_diagnosis import (
+            AOSPINE_6CLASSES,
+            INTERVENTION_CLASSES,
+            _ensure_evaluation_fields,
+            compute_binary_triage_metrics,
+            compute_evaluation_metrics,
+            normalize_class_name,
+        )
+
+        # 1. macro_f1 excludes zero-support classes and excluded_from_cm counts Normal predictions
+        m6 = compute_evaluation_metrics(
+            y_true=['A3', 'A4', 'C'],
+            y_pred=['A3', 'Normal', 'C'],
+            class_order=AOSPINE_6CLASSES,
+        )
+        self.assertEqual(m6['excluded_from_cm'], 1)
+        self.assertAlmostEqual(m6['macro_f1'], round((1.0 + 0.0 + 1.0) / 3.0, 4), places=4)
+
+        # 2. non_a1_intervention must treat Normal as False (FN when GT is A3)
+        triage = compute_binary_triage_metrics(
+            [normalize_class_name(c) in INTERVENTION_CLASSES for c in ['A1', 'A3', 'A4']],
+            [normalize_class_name(p) in INTERVENTION_CLASSES for p in ['A1', 'Normal', 'A4']],
+        )
+        self.assertEqual((triage['tp'], triage['fp'], triage['tn'], triage['fn']), (1, 0, 1, 1))
+        self.assertEqual(triage['sensitivity'], 0.5)
+
+        # 3. _ensure_evaluation_fields validates FRACTURE_CLASSES strictly on legacy cache
+        for non_fx in ('Normal', 'A0', 'S1 (Tham chiếu)', 'Ngoài vùng khảo sát (Chạm biên CT)'):
+            legacy = {
+                'top1_level': 'L1',
+                'top1_class': non_fx,
+                'top2_levels': ['L1', 'L2'],
+                'ground_truth': {'true_levels': ['L1'], 'true_class': 'A3', 'true_group': 'A'},
+                'evaluation': {'loc_top1_match': True, 'loc_top2_match': True, 'cls_match': False, 'grp_match': False},
+            }
+            _ensure_evaluation_fields(legacy)
+            self.assertFalse(legacy['evaluation']['loc_top1_strict_match'])
+            self.assertFalse(legacy['evaluation']['joint_top1_cls_match'])
+        fx_legacy = {
+            'top1_level': 'L1',
+            'top1_class': 'A3',
+            'top2_levels': ['L1', 'L2'],
+            'ground_truth': {'true_levels': ['L1'], 'true_class': 'A3', 'true_group': 'A'},
+            'evaluation': {'loc_top1_match': True, 'loc_top2_match': True, 'cls_match': True, 'grp_match': True},
+        }
+        _ensure_evaluation_fields(fx_legacy)
+        self.assertTrue(fx_legacy['evaluation']['loc_top1_strict_match'])
+        self.assertTrue(fx_legacy['evaluation']['joint_top1_cls_match'])
+        self.assertTrue(fx_legacy['evaluation']['joint_top1_grp_match'])
+
+    def test_stage1_summary_payload_controls_and_zero_denominator_none(self):
+        """Stage 1: verify summary keys in OOF (no 7class) vs Prod (7class_with_controls) and None on zero denominators."""
+        import SimpleITK as sitk
+        from unittest.mock import patch
+        from spinal_ct.localization import LEVELS
+        from scripts.run_batch_diagnosis import run_batch_diagnosis
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            raw_root = tmp / 'raw'
+            out_root = tmp / 'output'
+            (raw_root / 'A1' / 'pat a1').mkdir(parents=True)
+            (raw_root / 'No fracture' / 'pat ctrl').mkdir(parents=True)
+            (raw_root / 'data ngay 27.09.2026.csv').write_text(
+                'STT,Tên,Năm sinh,Đốt gãy,ID,phân loại,kèm theo\n'
+                '1,pat a1,1980,L1,SYN_A1,A1,\n',
+                encoding='utf-8',
+            )
+
+            vol = np.full((90, 80, 60), -200.0, dtype=np.float32)
+            lbl = np.zeros((90, 80, 60), dtype=np.uint8)
+            for z0, lvl_name in [(62, 'T12'), (38, 'L1'), (14, 'L2')]:
+                lid = LEVELS.index(lvl_name) + 1
+                vol[z0:z0 + 16, 15:35, 20:40] = 400.0
+                lbl[z0:z0 + 16, 15:35, 20:40] = lid
+                vol[z0 + 4:z0 + 12, 46:60, 27:33] = 350.0
+                lbl[z0 + 4:z0 + 12, 46:60, 27:33] = lid
+            ct_img = sitk.GetImageFromArray(vol)
+            lbl_img = sitk.GetImageFromArray(lbl)
+
+            for slug in ('pat_a1', 'pat_ctrl'):
+                m_dir = out_root / slug / 'dinh_vi_cot_song' / 'run_fast_test'
+                m_dir.mkdir(parents=True)
+                sitk.WriteImage(lbl_img, str(m_dir / 'vertebrae.nii.gz'))
+
+            fake_ser = {'uid': '1.2.3.4', 'slices': 60, 'kernel': 'BONEPLUS', 'axial': True}
+            with patch('scripts.run_batch_diagnosis.select_best_series', return_value=fake_ser), \
+                 patch('scripts.run_batch_diagnosis.load_ct', return_value=ct_img), \
+                 patch('scripts.run_batch_diagnosis._read_series_patient_identity', side_effect=[('SYN_A1', '1980'), ('SYN_CTRL', '1990')]):
+                summary = run_batch_diagnosis(
+                    force=True,
+                    oof=False,
+                    raw_root=raw_root,
+                    output_root=out_root,
+                )
+
+            self.assertNotIn('classification_7class', summary)
+            self.assertIsNotNone(summary['classification_7class_with_controls'])
+            self.assertEqual(summary['classification_7class_with_controls']['total'], 2)
+            self.assertEqual(summary['lesion_detection']['fracture_total'], 1)
+            self.assertEqual(summary['lesion_detection']['no_fracture_total'], 1)
+            self.assertIsNotNone(summary['lesion_detection']['specificity'])
+            reg_full = summary['breakdown_by_region']['full_3pillar']
+            # GT is A1 (non-instability): tp + fn == 0 -> triage_sensitivity must be None
+            self.assertIsNone(reg_full['triage_sensitivity'])
 
 
 if __name__ == '__main__':

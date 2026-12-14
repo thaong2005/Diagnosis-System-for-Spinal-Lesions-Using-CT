@@ -58,7 +58,10 @@ from spinal_ct.aospine_fusion import fuse_and_classify_spine
 from spinal_ct.aospine_rules import rank_and_classify_spine
 
 AOSPINE_6CLASSES = ['A1', 'A3', 'A4', 'B2', 'B3', 'C']
+AOSPINE_7CLASSES = ['Normal', 'A1', 'A3', 'A4', 'B2', 'B3', 'C']
 AOSPINE_GROUPS = ['A', 'B', 'C']
+FRACTURE_CLASSES = ('A1', 'A2', 'A3', 'A4', 'B1', 'B2', 'B3', 'C')
+INTERVENTION_CLASSES = ('A2', 'A3', 'A4', 'B1', 'B2', 'B3', 'C')
 DEFAULT_RAW_CATEGORIES = ('A1', 'A3', 'A4', 'B2', 'B3', 'C', 'No fracture')
 
 
@@ -113,6 +116,40 @@ def to_group(cls_name: str) -> str:
     if cls_upper.startswith('C'):
         return 'C'
     return 'Normal'
+
+
+def _canonical_eval_class(cls_name: str) -> str:
+    norm = normalize_class_name(cls_name)
+    return 'Normal' if norm == 'NORMAL' else norm
+
+
+def _ensure_evaluation_fields(diag: dict[str, Any]) -> dict[str, Any]:
+    """Ensure evaluation dictionary contains all Stage-1 strict/joint fields (legacy cache safe)."""
+    ev = dict(diag.get('evaluation') or {})
+    gt = diag.get('ground_truth') or {}
+    t_lvls = gt.get('true_levels') or []
+    t_cls = str(gt.get('true_class') or '')
+    t_grp = str(gt.get('true_group') or '')
+    top1_lvl = str(diag.get('top1_level') or '')
+    top1_cls = str(diag.get('top1_class') or '')
+    top2_lvls = list(diag.get('top2_levels') or [])
+
+    if 'loc_top1_match' not in ev:
+        ev['loc_top1_match'] = bool(top1_lvl in t_lvls)
+    if 'loc_top2_match' not in ev:
+        ev['loc_top2_match'] = any(lvl in t_lvls for lvl in top2_lvls)
+    if 'cls_match' not in ev:
+        ev['cls_match'] = bool(top1_cls == t_cls)
+    if 'grp_match' not in ev:
+        ev['grp_match'] = bool(to_group(top1_cls) == t_grp)
+
+    ev['loc_top1_strict_match'] = bool(
+        ev['loc_top1_match'] and normalize_class_name(top1_cls) in FRACTURE_CLASSES
+    )
+    ev['joint_top1_cls_match'] = bool(ev['loc_top1_match'] and ev['cls_match'])
+    ev['joint_top1_grp_match'] = bool(ev['loc_top1_match'] and ev['grp_match'])
+    diag['evaluation'] = ev
+    return diag
 
 
 def select_best_series(p_dir: Path, mask_path: Path | None = None) -> dict[str, Any] | None:
@@ -545,11 +582,14 @@ def compute_evaluation_metrics(
     k = len(class_order)
     class_to_idx = {c: i for i, c in enumerate(class_order)}
     cm = np.zeros((k, k), dtype=int)
+    excluded_from_cm = 0
     for t, p in zip(y_true, y_pred):
         t_idx = class_to_idx.get(t)
         p_idx = class_to_idx.get(p)
         if t_idx is not None and p_idx is not None:
             cm[t_idx, p_idx] += 1
+        else:
+            excluded_from_cm += 1
 
     recalls, f1s, supports = [], [], []
     per_class = {}
@@ -571,13 +611,15 @@ def compute_evaluation_metrics(
 
     acc = float(sum(1 for t, p in zip(y_true, y_pred) if t == p) / max(n, 1))
     bal_acc = float(np.mean(recalls)) if recalls else 0.0
-    macro_f1 = float(np.mean(f1s)) if f1s else 0.0
+    valid_f1s = [f for f, s in zip(f1s, supports) if s > 0]
+    macro_f1 = float(np.mean(valid_f1s)) if valid_f1s else 0.0
     tot_supp = sum(supports)
     weighted_f1 = float(sum(f * s for f, s in zip(f1s, supports)) / tot_supp) if tot_supp > 0 else 0.0
     qwk = quadratic_weighted_cohen_kappa(cm)
 
     return {
         'total': n,
+        'excluded_from_cm': excluded_from_cm,
         'accuracy': round(acc, 4),
         'balanced_accuracy': round(bal_acc, 4),
         'macro_f1': round(macro_f1, 4),
@@ -761,6 +803,7 @@ def run_batch_diagnosis(
             try:
                 cached_res = json.loads(diag_file.read_text(encoding='utf-8'))
                 if cached_res.get('has_3pillar_fusion') and (not oof or cached_res.get('oof_fold_id') is not None):
+                    _ensure_evaluation_fields(cached_res)
                     print(f"  -> BỎ QUA: Đã có kết quả trong {diag_file.name}.")
                     skipped.append({'category': cat, 'patient_name': p_name, 'slug': slug, 'diagnosis': cached_res})
                     results.append({'category': cat, 'patient_name': p_name, 'slug': slug, 'status': 'SKIPPED_3PILLAR_EXISTS', 'diagnosis': cached_res})
@@ -998,6 +1041,12 @@ def run_batch_diagnosis(
                 cls_match = (top1['predicted_class'] == t_cls)
                 grp_match = (to_group(top1['predicted_class']) == t_grp)
 
+            loc_top1_strict_match = bool(
+                loc_top1_match and normalize_class_name(top1['predicted_class']) in FRACTURE_CLASSES
+            )
+            joint_top1_cls_match = bool(loc_top1_match and cls_match)
+            joint_top1_grp_match = bool(loc_top1_match and grp_match)
+
             print(f"  -> KẾT QUẢ AI: {top1['level']} · {top1['predicted_class']} (Độ tin cậy: {top1['confidence']:.1%}, thời gian: {elapsed_diag:.2f}s)")
             if gt_entry:
                 loc_mark = '✅' if loc_top1_match else ('⚠️ (Top-2)' if loc_top2_match else '❌')
@@ -1040,6 +1089,9 @@ def run_batch_diagnosis(
                     'loc_top2_match': loc_top2_match,
                     'cls_match': cls_match,
                     'grp_match': grp_match,
+                    'loc_top1_strict_match': loc_top1_strict_match,
+                    'joint_top1_cls_match': joint_top1_cls_match,
+                    'joint_top1_grp_match': joint_top1_grp_match,
                 },
                 'created_at': time.strftime('%Y-%m-%d %H:%M:%S'),
             }
@@ -1077,7 +1129,11 @@ def run_batch_diagnosis(
         print("-" * 65)
 
     # Compute Final Evaluation Metrics strictly on labeled CSV cases; track unlabeled cases separately
-    evaluable = [r['diagnosis'] for r in results if r.get('diagnosis') and r['diagnosis'].get('ground_truth')]
+    evaluable = [
+        _ensure_evaluation_fields(r['diagnosis'])
+        for r in results
+        if r.get('diagnosis') and r['diagnosis'].get('ground_truth')
+    ]
     unlabeled_cases = [
         {
             'category': r['category'],
@@ -1094,7 +1150,10 @@ def run_batch_diagnosis(
     ]
     n_eval = len(evaluable)
     loc_top1_hits = sum(1 for e in evaluable if e['evaluation']['loc_top1_match'])
+    loc_top1_strict_hits = sum(1 for e in evaluable if e['evaluation']['loc_top1_strict_match'])
     loc_top2_hits = sum(1 for e in evaluable if e['evaluation']['loc_top2_match'])
+    joint_top1_6class_hits = sum(1 for e in evaluable if e['evaluation']['joint_top1_cls_match'])
+    joint_top1_group_hits = sum(1 for e in evaluable if e['evaluation']['joint_top1_grp_match'])
 
     y_true_cls = [e['ground_truth']['true_class'] for e in evaluable]
     y_pred_cls = [e['top1_class'] for e in evaluable]
@@ -1105,6 +1164,34 @@ def run_batch_diagnosis(
     metrics_6cls = compute_evaluation_metrics(y_true_cls, y_pred_cls, AOSPINE_6CLASSES)
     metrics_grp = compute_evaluation_metrics(y_true_grp, y_pred_grp, AOSPINE_GROUPS)
 
+    fracture_detected_tp = sum(1 for p in y_pred_cls if normalize_class_name(p) in FRACTURE_CLASSES)
+    fracture_missed_fn = n_eval - fracture_detected_tp
+    no_fracture_cases = [
+        u for u in unlabeled_cases if str(u.get('category', '')).strip().lower() == 'no fracture'
+    ]
+    no_fracture_total = len(no_fracture_cases)
+    no_fracture_tn = sum(1 for u in no_fracture_cases if _canonical_eval_class(u['top1_class']) == 'Normal')
+    no_fracture_fp = no_fracture_total - no_fracture_tn
+    lesion_detection = {
+        'fracture_total': n_eval,
+        'fracture_detected_tp': fracture_detected_tp,
+        'fracture_missed_fn': fracture_missed_fn,
+        'sensitivity': round(fracture_detected_tp / n_eval, 4) if n_eval > 0 else None,
+        'no_fracture_total': no_fracture_total,
+        'no_fracture_tn': no_fracture_tn,
+        'no_fracture_fp': no_fracture_fp,
+        'specificity': round(no_fracture_tn / no_fracture_total, 4) if no_fracture_total > 0 else None,
+    }
+
+    metrics_7cls_with_controls = None
+    if no_fracture_cases:
+        y_true_7_ctrl = [_canonical_eval_class(c) for c in y_true_cls] + ['Normal'] * no_fracture_total
+        y_pred_7_ctrl = (
+            [_canonical_eval_class(p) for p in y_pred_cls]
+            + [_canonical_eval_class(u['top1_class']) for u in no_fracture_cases]
+        )
+        metrics_7cls_with_controls = compute_evaluation_metrics(y_true_7_ctrl, y_pred_7_ctrl, AOSPINE_7CLASSES)
+
     instability_classes = ('C', 'B3', 'B2', 'A4')
     surgical_instability_triage = {
         'instability_c_b3_b2_a4': compute_binary_triage_metrics(
@@ -1112,10 +1199,56 @@ def run_batch_diagnosis(
             [normalize_class_name(p) in instability_classes for p in y_pred_cls],
         ),
         'non_a1_intervention': compute_binary_triage_metrics(
-            [c != 'A1' for c in y_true_cls],
-            [normalize_class_name(p) != 'A1' for p in y_pred_cls],
+            [normalize_class_name(c) in INTERVENTION_CLASSES for c in y_true_cls],
+            [normalize_class_name(p) in INTERVENTION_CLASSES for p in y_pred_cls],
         ),
     }
+
+    region_buckets: dict[str, list[dict[str, Any]]] = {}
+    for e in evaluable:
+        t_lvls = (e.get('ground_truth') or {}).get('true_levels') or []
+        modes = [get_region_biomech_config(lvl)['ai_mode'] for lvl in t_lvls]
+        reg_mode = 'full_3pillar' if 'full_3pillar' in modes else (modes[0] if modes else 'unknown')
+        region_buckets.setdefault(reg_mode, []).append(e)
+
+    breakdown_by_region: dict[str, dict[str, Any]] = {}
+    for reg_mode, items in sorted(region_buckets.items()):
+        cnt = len(items)
+        r_top1 = sum(1 for it in items if it['evaluation']['loc_top1_match'])
+        r_strict = sum(1 for it in items if it['evaluation']['loc_top1_strict_match'])
+        r_joint = sum(1 for it in items if it['evaluation']['joint_top1_cls_match'])
+        r_cls_hits = sum(1 for it in items if it['evaluation']['cls_match'])
+        r_tp = sum(1 for it in items if it['ground_truth']['true_class'] in instability_classes and normalize_class_name(it['top1_class']) in instability_classes)
+        r_fp = sum(1 for it in items if it['ground_truth']['true_class'] not in instability_classes and normalize_class_name(it['top1_class']) in instability_classes)
+        r_tn = sum(1 for it in items if it['ground_truth']['true_class'] not in instability_classes and normalize_class_name(it['top1_class']) not in instability_classes)
+        r_fn = sum(1 for it in items if it['ground_truth']['true_class'] in instability_classes and normalize_class_name(it['top1_class']) not in instability_classes)
+        conf_counts: dict[tuple[str, str], int] = {}
+        for it in items:
+            tc, pc = it['ground_truth']['true_class'], it['top1_class']
+            if tc != pc:
+                conf_counts[(tc, pc)] = conf_counts.get((tc, pc), 0) + 1
+        top_confs = [
+            {'true': tc, 'pred': pc, 'count': c_cnt}
+            for (tc, pc), c_cnt in sorted(conf_counts.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1]))[:5]
+        ]
+        breakdown_by_region[reg_mode] = {
+            'count': cnt,
+            'top1_hits': r_top1,
+            'top1_accuracy': round(r_top1 / cnt, 4) if cnt > 0 else None,
+            'top1_strict_hits': r_strict,
+            'top1_strict_accuracy': round(r_strict / cnt, 4) if cnt > 0 else None,
+            'joint_top1_6class_hits': r_joint,
+            'joint_top1_6class_accuracy': round(r_joint / cnt, 4) if cnt > 0 else None,
+            'accuracy_6class': round(r_cls_hits / cnt, 4) if cnt > 0 else None,
+            'triage_tp': r_tp,
+            'triage_fp': r_fp,
+            'triage_tn': r_tn,
+            'triage_fn': r_fn,
+            'triage_sensitivity': round(r_tp / (r_tp + r_fn), 4) if (r_tp + r_fn) > 0 else None,
+            'triage_specificity': round(r_tn / (r_tn + r_fp), 4) if (r_tn + r_fp) > 0 else None,
+            'triage_f1': round((2.0 * r_tp) / (2 * r_tp + r_fp + r_fn), 4) if (2 * r_tp + r_fp + r_fn) > 0 else None,
+            'top_confusions': top_confs,
+        }
 
     singleton_isolated = bool(
         oof and morph_mod._INFERENCE_ENGINE is None and morph_mod._PROTOTYPE_BANK is None
@@ -1144,13 +1277,22 @@ def run_batch_diagnosis(
         'failure_count': len(failures),
         'localization': {
             'top1_hits': loc_top1_hits,
-            'top1_accuracy': round(loc_top1_hits / max(n_eval, 1), 4),
+            'top1_accuracy': round(loc_top1_hits / n_eval, 4) if n_eval > 0 else None,
+            'top1_strict_hits': loc_top1_strict_hits,
+            'top1_strict_accuracy': round(loc_top1_strict_hits / n_eval, 4) if n_eval > 0 else None,
             'top2_hits': loc_top2_hits,
-            'top2_accuracy': round(loc_top2_hits / max(n_eval, 1), 4),
+            'top2_accuracy': round(loc_top2_hits / n_eval, 4) if n_eval > 0 else None,
+            'joint_top1_6class_hits': joint_top1_6class_hits,
+            'joint_top1_6class_accuracy': round(joint_top1_6class_hits / n_eval, 4) if n_eval > 0 else None,
+            'joint_top1_group_hits': joint_top1_group_hits,
+            'joint_top1_group_accuracy': round(joint_top1_group_hits / n_eval, 4) if n_eval > 0 else None,
         },
+        'lesion_detection': lesion_detection,
         'classification_6class': metrics_6cls,
+        'classification_7class_with_controls': metrics_7cls_with_controls,
         'classification_group': metrics_grp,
         'surgical_instability_triage': surgical_instability_triage,
+        'breakdown_by_region': breakdown_by_region,
         'results': results,
         'failures': failures,
     }
@@ -1163,9 +1305,15 @@ def run_batch_diagnosis(
         print(f"Cách ly Singleton (_INFERENCE_ENGINE/_PROTOTYPE_BANK == None): {singleton_isolated}")
     print(f"Chạy thành công: {summary_payload['success_count']}/{len(patients)}")
     print(f"Thất bại: {len(failures)}")
-    print(f"Định vị tổn thương Top-1: {loc_top1_hits}/{n_eval} ({summary_payload['localization']['top1_accuracy']:.1%})")
-    print(f"Định vị tổn thương Top-2: {loc_top2_hits}/{n_eval} ({summary_payload['localization']['top2_accuracy']:.1%})")
-    print(f"Phân loại 6 Lớp AO Spine (A1-C): Độ chính xác = {metrics_6cls['accuracy']:.1%} | Balanced Acc = {metrics_6cls['balanced_accuracy']:.1%} | Macro-F1 = {metrics_6cls['macro_f1']:.4f} | Kappa = {metrics_6cls['quadratic_weighted_kappa']:.4f}")
+    if n_eval > 0:
+        print(f"Định vị tổn thương Top-1: {loc_top1_hits}/{n_eval} ({summary_payload['localization']['top1_accuracy']:.1%}) | Strict: {loc_top1_strict_hits}/{n_eval} ({summary_payload['localization']['top1_strict_accuracy']:.1%})")
+        print(f"Định vị tổn thương Top-2: {loc_top2_hits}/{n_eval} ({summary_payload['localization']['top2_accuracy']:.1%})")
+        print(f"End-to-End Joint Top-1 + 6-Class: {joint_top1_6class_hits}/{n_eval} ({summary_payload['localization']['joint_top1_6class_accuracy']:.1%}) | + Group: {joint_top1_group_hits}/{n_eval} ({summary_payload['localization']['joint_top1_group_accuracy']:.1%})")
+        spec_str = f" | Spec(No-Fx) = {lesion_detection['specificity']:.1%}" if lesion_detection['specificity'] is not None else ""
+        print(f"Phát hiện tổn thương: Sens = {lesion_detection['sensitivity']:.1%} ({fracture_detected_tp}/{n_eval}){spec_str}")
+    print(f"Phân loại 6 Lớp AO Spine (A1-C): Độ chính xác = {metrics_6cls['accuracy']:.1%} | Balanced Acc = {metrics_6cls['balanced_accuracy']:.1%} | Macro-F1 = {metrics_6cls['macro_f1']:.4f} | Kappa = {metrics_6cls['quadratic_weighted_kappa']:.4f} (excluded={metrics_6cls['excluded_from_cm']})")
+    if metrics_7cls_with_controls is not None:
+        print(f"Phân loại 7 Lớp (+ No fracture): Acc = {metrics_7cls_with_controls['accuracy']:.1%} | Macro-F1 = {metrics_7cls_with_controls['macro_f1']:.4f} | Kappa = {metrics_7cls_with_controls['quadratic_weighted_kappa']:.4f}")
     print(f"Phân loại Cấp Nhóm (A vs B vs C): Độ chính xác = {metrics_grp['accuracy']:.1%} | Macro-F1 = {metrics_grp['macro_f1']:.4f}")
     print(f"Sàng lọc Mất vững Phẫu thuật (C/B3/B2/A4): Acc = {triage_main['accuracy']:.1%} | Sens = {triage_main['sensitivity']:.1%} | Spec = {triage_main['specificity']:.1%} | F1 = {triage_main['f1']:.4f}")
     print(f"Dữ liệu tổng hợp lưu tại: {summary_file}")
