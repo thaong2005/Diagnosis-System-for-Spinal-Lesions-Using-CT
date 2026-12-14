@@ -353,9 +353,12 @@ def fuse_vertebra_concept_probabilities(
     # Guard 1: Intact Wall Guard (Rescues pure A1 from CNN false alarms)
     severe_visual_burst = (
         (not is_classic_a1_wedge)
-        and (rel_coll < 0.72)
+        and (not is_normal_consensus)
+        and (not is_body_intact)
         and (dl_pw_val >= 0.85)
-        and (p_anom >= 0.50)
+        and (p_anom >= 0.55)
+        and (proto_cls not in ('', 'Normal'))
+        and (rel_coll < 0.72 or (delta_pw >= 0.70 and rel_coll < 0.85))
     )
     if q_seg >= 0.70 and delta_pw < pw_intact_max_mm and p_rule['p_pw'] < 0.15 and not severe_visual_burst:
         max_pw = 0.05 if is_classic_a1_wedge else 0.35
@@ -364,6 +367,13 @@ def fuse_vertebra_concept_probabilities(
             triggered_guards.append(
                 f"Intact Wall Guard (q_seg={q_seg:.2f}, delta_pw={delta_pw:.1f}mm: S_pw constrained to {s_pw:.4f} <= {max_pw:.2f})"
             )
+
+    if severe_visual_burst and s_pw < 0.55:
+        s_pw = max(s_pw, 0.55)
+        s_frac = max(s_frac, 0.65)
+        triggered_guards.append(
+            f"Multimodal Visual Burst Support (dl_pw={dl_pw_val:.2f}, p_anom={p_anom:.2f}, rel_coll={rel_coll:.2f}, delta_pw={delta_pw:.2f}mm: S_pw >= 0.55)"
+        )
 
     # Guard 2: Bone Fragment Floor Guard (Burst fracture with clear retropulsion)
     if delta_pw >= pw_floor_mm and not is_normal_consensus:

@@ -1001,6 +1001,14 @@ class TestProductionThreePillarIntegration(unittest.TestCase):
             # GT is A1 (non-instability): tp + fn == 0 -> triage_sensitivity must be None
             self.assertIsNone(reg_full['triage_sensitivity'])
 
+    def test_stage2b_normalize_level_name_multilevel_d_to_t(self):
+        """Stage 2B: normalize_level_name converts all D-prefixed thoracic tokens in multi-level strings."""
+        from scripts.run_batch_diagnosis import normalize_level_name
+
+        self.assertEqual(normalize_level_name('D11-D12'), 'T11-T12')
+        self.assertEqual(normalize_level_name('D12-L1'), 'T12-L1')
+        self.assertEqual(normalize_level_name('T11-D12'), 'T11-T12')
+
 
 if __name__ == '__main__':
     unittest.main()

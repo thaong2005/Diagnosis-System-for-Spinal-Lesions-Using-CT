@@ -854,6 +854,41 @@ class TestAOSpineFusion(unittest.TestCase):
         res = fuse_and_classify_spine([sev_c], [dl_c], dl_model_trained=True, prototype_results_list=[proto_c])
         self.assertEqual(res['ranked_vertebrae'][0]['predicted_class'], 'C')
 
+    def test_stage2b_multimodal_visual_burst_support(self):
+        """Stage 2B: severe_visual_burst rescues borderline-dpw burst when CNN+Proto+Morph agree, without hurting A1."""
+        borderline_burst = {
+            'level': 'L1', 'q_seg': 1.0, 'relative_collapse_ratio': 0.82,
+            'ha_hp_ratio': 0.93, 'hm_hp_ratio': 0.79, 'delta_posterior_mm': 0.93,
+            'isp_ratio': 1.26, 'translation_mm': 0.62,
+        }
+        dl_high = {'p_pw': 0.87, 'p_ep2': 0.68, 'p_post_tb': 0.30, 'p_ant_tb': 0.02, 'p_trans': 0.15, 'p_fracture': 0.90}
+        proto_a3 = {'is_anomaly': True, 'p_anomaly': 0.58, 'predicted_class': 'A3', 'class_probabilities': {'A3': 0.45, 'A4': 0.20}}
+
+        fused_b, diag_b = fuse_vertebra_concept_probabilities(
+            borderline_burst, dl_probs=dl_high, dl_model_trained=True, prototype_result=proto_a3
+        )
+        self.assertGreaterEqual(fused_b['p_pw'], 0.55)
+        self.assertTrue(any('Multimodal Visual Burst Support' in g for g in diag_b['triggered_guards']))
+
+        # dl_pw < 0.85 must NOT trigger Multimodal Visual Burst Support
+        dl_mid = dict(dl_high, p_pw=0.73)
+        fused_mid, diag_mid = fuse_vertebra_concept_probabilities(
+            borderline_burst, dl_probs=dl_mid, dl_model_trained=True, prototype_result=proto_a3
+        )
+        self.assertLess(fused_mid['p_pw'], 0.55)
+        self.assertFalse(any('Multimodal Visual Burst Support' in g for g in diag_mid['triggered_guards']))
+
+        # Classic A1 wedge (delta_pw=0.30, dl_pw=0.17) must remain A1
+        classic_a1 = {
+            'level': 'L1', 'q_seg': 1.0, 'relative_collapse_ratio': 0.95,
+            'ha_hp_ratio': 0.78, 'hm_hp_ratio': 0.81, 'delta_posterior_mm': 0.30,
+            'isp_ratio': 1.00, 'translation_mm': 0.40,
+        }
+        dl_a1 = {'p_pw': 0.17, 'p_ep2': 0.10, 'p_post_tb': 0.08, 'p_ant_tb': 0.01, 'p_trans': 0.05, 'p_fracture': 0.25}
+        proto_norm = {'is_anomaly': False, 'p_anomaly': 0.39, 'predicted_class': 'Normal', 'class_probabilities': {'Normal': 0.70}}
+        res_a1 = fuse_and_classify_spine([classic_a1], [dl_a1], dl_model_trained=True, prototype_results_list=[proto_norm])
+        self.assertEqual(res_a1['ranked_vertebrae'][0]['predicted_class'], 'A1')
+
 
 if __name__ == '__main__':
     unittest.main()

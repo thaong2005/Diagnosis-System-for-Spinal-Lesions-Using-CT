@@ -80,7 +80,7 @@ def normalize_level_name(level_str: str) -> str:
     s = str(level_str).replace('\xa0', ' ').strip().upper()
     s = re.sub(r'\s+', ' ', s)
     s = re.sub(r'^G[ÃA]Y\s+', '', s)
-    s = re.sub(r'^D(\d+)', r'T\1', s)
+    s = re.sub(r'\bD(\d+)', r'T\1', s)
     s = re.sub(r'([CDTLS])0+(\d+)', r'\1\2', s)
     return s
 

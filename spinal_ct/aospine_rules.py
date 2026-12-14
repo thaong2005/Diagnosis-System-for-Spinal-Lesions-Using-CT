@@ -221,9 +221,10 @@ def compute_anatomical_rule_probabilities(metrics: dict[str, Any]) -> dict[str, 
             (up_def >= 1.5 and lo_def >= 1.5)
             or (relative_collapse_ratio < 0.72 and hm_hp < 0.75)
             or (relative_collapse_ratio < 0.65 and ha_hp >= 0.75)
+            or (relative_collapse_ratio < 0.76 and ha_hp >= 0.85 and hm_hp >= 0.85)
             or (
                 relative_collapse_ratio < 0.65
-                and delta_posterior_mm >= 3.5
+                and delta_posterior_mm >= cfg['pw_floor_mm']
                 and not is_isolated_single_ep
             )
         ):
@@ -472,6 +473,13 @@ def evaluate_aospine_decision_tree(
         abnormal_candidates = {k: v for k, v in class_probs.items() if k not in ('Normal', 'A0')}
         predicted_class = max(abnormal_candidates, key=abnormal_candidates.get)
     confidence = float(class_probs[predicted_class])
+
+    if predicted_class in ('A1', 'A2'):
+        p_burst = float(class_probs.get('A3', 0.0)) + float(class_probs.get('A4', 0.0))
+        p_non_burst = float(class_probs.get('A1', 0.0)) + float(class_probs.get('A2', 0.0))
+        if p_burst > p_non_burst:
+            predicted_class = 'A4' if class_probs.get('A4', 0.0) >= class_probs.get('A3', 0.0) else 'A3'
+            confidence = float(p_burst)
 
     # Check for Classic A1 Wedge Guard
     is_classic_a1_wedge = is_classic_wedge_fracture(metrics, s_ep2=s_ep2)
@@ -758,13 +766,20 @@ def rank_and_classify_spine(
 
         collapse_ev = float(np.clip((0.92 - rel_coll) / 0.35, 0.0, 1.0))
         wedge_ev = float(np.clip((0.85 - min(ha_r, hm_r)) / 0.30, 0.0, 1.0))
-        asym_ev = 0.50 if max(ha_r, hm_r) > 1.45 else 0.0
-        body_deform_ev = max(collapse_ev, wedge_ev, asym_ev)
         dp_val = float(raw_m.get('delta_posterior_mm', 0.0))
+        trans_val = float(raw_m.get('translation_mm', 0.0))
+        is_regional_bevel_loc = (
+            ev.get('ai_mode') == 'regional_2pillar'
+            and ha_r >= 0.75
+            and hm_r >= 1.25
+            and dp_val < 1.5
+            and trans_val < 2.5
+        )
+        asym_ev = 0.0 if is_regional_bevel_loc else (0.50 if max(ha_r, hm_r) > 1.45 else 0.0)
+        body_deform_ev = max(collapse_ev, wedge_ev, asym_ev)
         pw_ev = float(np.clip(dp_val / 6.0, 0.0, 1.0)) * (
             1.0 if body_deform_ev >= 0.15 else 0.35
         )
-        trans_val = float(raw_m.get('translation_mm', 0.0))
         disloc_ev = (
             float(np.clip((trans_val - 3.5) / 4.0, 0.0, 1.0))
             if cls_name == 'C' and body_deform_ev >= 0.15
