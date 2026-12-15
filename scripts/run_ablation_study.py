@@ -1,17 +1,17 @@
-"""Ablation Study & 3-Way Architectural Comparison for AO Spine Classification (Phase 3 - Step 7).
+"""Kiểm thử Sức bền Mô phỏng (Synthetic Stress-Test / Simulated DL Scenarios).
 
-Evaluates and compares:
-1. Model 1 (Rule-Only Baseline):
-   Pure morphometry (spinal_ct.morphometry + spinal_ct.aospine_rules).
-   Robust on clear masks (q_seg >= 0.70) and zero-shot rare classes (A1, B3);
-   degrades on fragmented/comminuted masks (q_seg < 0.45).
-2. Model 2 (Pure DL Concept CNN):
-   DualStreamAOSpineNet without physical rules and without boundary guards.
-   Robust on severe comminution and broken masks, but fails on zero-shot rare classes (A1, B3).
-3. Model 3 (Proposed Hybrid AI + Adaptive Rule Fusion):
-   Adaptive Rule Fusion Layer (spinal_ct.aospine_fusion) with reciprocal reliability
-   weighting alpha(q_seg) and 5 Anatomical Boundary Guards.
-   Combines the strengths of both: 100% on rare classes, high sensitivity on broken masks.
+Ghi chú minh bạch:
+- Tập kiểm định trong script này là dữ liệu ROI 2.5D và chỉ số hình thái được **sinh tổng hợp**
+  bằng `generate_anatomical_dual_roi_sample()`, kết hợp xác suất CNN giả lập (`simulated_dl`)
+  cho các kịch bản biên (`rare_zero_shot`, `broken_mask`, `borderline_pitfall`).
+- Đây KHÔNG phải đánh giá trên ảnh CT lâm sàng thực tế. Để xem đối chứng thực nghiệm
+  4 cấu hình trên 52 ca CT thật (5-Fold OOF), hãy chạy `scripts/run_real_oof_ablation.py`.
+
+Evaluates and compares under synthetic stress-test scenarios:
+1. Model 1 (Rule-Only Baseline): Pure morphometry (spinal_ct.morphometry + spinal_ct.aospine_rules).
+2. Model 2 (Pure DL Concept CNN): DualStreamAOSpineNet without physical rules or boundary guards.
+3. Model 3 (Proposed Hybrid AI + Adaptive Rule Fusion): Adaptive Rule Fusion Layer
+   (spinal_ct.aospine_fusion) with reciprocal reliability weighting alpha(q_seg) and Guards.
 
 Outputs:
 - outputs/ablation_study/ablation_report.md
@@ -121,7 +121,7 @@ def build_evaluation_cohort(
     gt_file: str | Path = 'data/raw/data ngay 27.09.2026.xlsx',
     seed: int = 42,
 ) -> list[dict[str, Any]]:
-    """Build standardized 54-case benchmark cohort matching project clinical distribution."""
+    """Build synthetic 54-case stress-test cohort mirroring project class distribution (not real CT)."""
     gt_path = Path(gt_file)
     cohort: list[dict[str, Any]] = []
 
@@ -488,10 +488,10 @@ def export_ablation_reports(
 
     header_cols = " | ".join(AOSPINE_6CLASSES)
 
-    md_content = f"""# Báo Cáo Nghiên Cứu Đối Chứng (Ablation Study)
-## So sánh Đối diện 3 Phương án Kiến trúc Phân loại Tổn thương Cột sống AO Spine
+    md_content = f"""# Báo Cáo Kiểm Thử Sức Bền Mô Phỏng (Synthetic Stress-Test / Simulated DL Scenarios)
+## So sánh Đối diện 3 Phương án Kiến trúc trên Kịch bản ROI Sinh Tổng hợp & Xác suất DL Giả lập
 
-**Tập kiểm định:** 54 ca lâm sàng thực tế theo phân bố dự án (`A4: 19, A3: 14, B2: 14, C: 5, A1: 1, B3: 1`)  
+**Tập kiểm định:** 54 kịch bản mô phỏng sinh tổng hợp bởi `generate_anatomical_dual_roi_sample()` kèm xác suất CNN giả lập (`simulated_dl`) cho các ca biên theo phân bố (`A4: 19, A3: 14, B2: 14, C: 5, A1: 1, B3: 1`) — **không phải dữ liệu CT lâm sàng thực tế** (xem đối chứng 52 ca CT thật 5-Fold OOF tại `scripts/run_real_oof_ablation.py`).  
 **Ngày thực hiện:** {time.strftime('%d/%m/%Y %H:%M:%S')}  
 **Trạng thái kiểm toán:** Đạt chuẩn hợp đồng sản xuất (Zero Patient Leakage & Zero-shot Rare Isolation)
 
@@ -555,11 +555,11 @@ def export_ablation_reports(
 
 ---
 
-### 4. Kết Luận Luận Văn
+### 4. Kết Luận Kiểm Thử Sức Bền Mô Phỏng
 
 1. **Tính vượt trội:** Phương án Hybrid AI đạt điểm số cao nhất trên mọi chỉ số tổng hợp (**Macro-F1 = {m3['macro_f1']:.4f}**, **Cohen Kappa = {m3['quadratic_weighted_kappa']:.4f}**), vượt trội hơn cả Rule đơn thuần lẫn Deep Learning đơn thuần.
 2. **Khắc phục điểm mù song phương:** Rule bảo vệ DL khỏi ảo giác trên dữ liệu hiếm ($n=1$), trong khi DL bảo vệ Rule khỏi sự cố gãy vỡ mask hình học.
-3. **Hiệu năng thời gian thực:** Toàn bộ chuỗi suy luận Hybrid chỉ tiêu tốn **{m3['latency_ms_per_case']:.1f} ms / ca** trên CPU, hoàn toàn sẵn sàng cho triển khai thực địa lâm sàng.
+3. **Hiệu năng thời gian thực:** Toàn bộ chuỗi suy luận Hybrid chỉ tiêu tốn **{m3['latency_ms_per_case']:.1f} ms / ca** trên CPU, đáp ứng yêu cầu thời gian thực trên CPU (đánh giá lâm sàng thực tế xem scripts/run_real_oof_ablation.py).
 """
 
     (out_dir / 'ablation_report.md').write_text(md_content, encoding='utf-8')
@@ -574,7 +574,7 @@ def run_ablation_study(
 ) -> dict[str, Any]:
     """Execute complete ablation study, print comparison table, and export reports."""
     print("================================================================================")
-    print("RUNNING ABLATION STUDY: 3-WAY ARCHITECTURAL COMPARISON (AO SPINE)")
+    print("RUNNING SYNTHETIC STRESS-TEST ABLATION (SIMULATED DL SCENARIOS - AO SPINE)")
     print("================================================================================")
 
     # 1. Load trained model
@@ -587,7 +587,7 @@ def run_ablation_study(
         print(f"Warning: {m_path} not found; running with initialized model weights.")
 
     # 2. Build benchmark cohort
-    print("Building standardized 54-patient benchmark cohort...")
+    print("Building synthetic 54-case stress-test cohort (generated ROIs + simulated DL)...")
     cohort = build_evaluation_cohort(gt_file=gt_file, seed=seed)
     print(f"Cohort ready: {len(cohort)} cases total.")
 
@@ -623,7 +623,7 @@ def run_ablation_study(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run AO Spine 3-Way Ablation Study.")
+    parser = argparse.ArgumentParser(description="Run AO Spine Synthetic Stress-Test Ablation (Simulated DL Scenarios).")
     parser.add_argument('--model', type=str, default='models/aospine_dualstream_best.pt', help="Trained model path.")
     parser.add_argument('--gt', type=str, default='data/raw/data ngay 27.09.2026.xlsx', help="Ground truth path.")
     parser.add_argument('--output-dir', type=str, default='outputs/ablation_study', help="Output report directory.")

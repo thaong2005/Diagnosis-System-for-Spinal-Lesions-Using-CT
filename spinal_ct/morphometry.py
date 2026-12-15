@@ -1765,30 +1765,111 @@ def compute_intervertebral_metrics(vertebrae_data: list[dict],
     return results
 
 
+def detect_broken_spine_mask(diag_res: dict[str, Any]) -> list[str]:
+    """Detect mask discontinuities using vertebral geometry only."""
+    ranked_vertebrae = diag_res.get('ranked_vertebrae') or []
+    valid_by_level: dict[str, dict[str, Any]] = {}
+    for vertebra in ranked_vertebrae:
+        level = str(vertebra.get('level', '')).upper()
+        if level not in AOSPINE_TARGET_LEVELS:
+            continue
+        raw_metrics = vertebra.get('raw_metrics') or {}
+        if (
+            vertebra.get('is_fov_truncated', raw_metrics.get('is_fov_truncated', False))
+            or vertebra.get('predicted_class') == 'Ngoài vùng khảo sát (Chạm biên CT)'
+            or level in ANATOMICAL_REFERENCE_LEVELS
+            or vertebra.get('ai_mode') == 'anatomical_reference'
+        ):
+            continue
+        valid_by_level[level] = vertebra
+
+    reasons: list[str] = []
+    for level in AOSPINE_TARGET_LEVELS:
+        vertebra = valid_by_level.get(level)
+        if vertebra is None:
+            continue
+        raw_metrics = vertebra.get('raw_metrics') or {}
+        fusion_diagnostics = vertebra.get('fusion_diagnostics') or {}
+        q_seg = float(fusion_diagnostics.get('q_seg', 1.0))
+        rel_coll = float(raw_metrics.get('relative_collapse_ratio', 1.0))
+        ha_hp = float(raw_metrics.get('ha_hp_ratio', 1.0))
+        hm_hp = float(raw_metrics.get('hm_hp_ratio', 1.0))
+
+        if q_seg < 0.40:
+            reasons.append(f'{level}: q_seg={q_seg:.3f} < 0.40')
+        if rel_coll < 0.25:
+            reasons.append(f'{level}: relative_collapse_ratio={rel_coll:.3f} < 0.25')
+        if ha_hp > 1.80:
+            reasons.append(f'{level}: ha_hp_ratio={ha_hp:.3f} > 1.80')
+        if hm_hp > 1.80:
+            reasons.append(f'{level}: hm_hp_ratio={hm_hp:.3f} > 1.80')
+
+    present_levels = [level for level in AOSPINE_TARGET_LEVELS if level in valid_by_level]
+    if len(present_levels) > 1:
+        first_idx = AOSPINE_TARGET_LEVELS.index(present_levels[0])
+        last_idx = AOSPINE_TARGET_LEVELS.index(present_levels[-1])
+        missing_levels = [
+            level for level in AOSPINE_TARGET_LEVELS[first_idx:last_idx + 1]
+            if level not in valid_by_level
+        ]
+        if missing_levels:
+            reasons.append(
+                f"Khuyết đốt nội bộ trong chuỗi T10–L5: {', '.join(missing_levels)}"
+            )
+
+    return reasons
+
+
 _INFERENCE_ENGINE = None
 _PROTOTYPE_BANK = None
 
 
-def get_aospine_inference_engine(model_path: str | Path | None = None):
-    """Lazy-load singleton BatchedCPUInferenceEngine from checkpoint."""
+def get_aospine_inference_engine(
+    model_path: str | Path | None = None,
+    *,
+    use_ensemble: bool = True,
+    models_dir: str | Path = 'models',
+):
+    """Lazy-load singleton EnsembleCPUInferenceEngine (5-fold) or BatchedCPUInferenceEngine."""
     global _INFERENCE_ENGINE
     if _INFERENCE_ENGINE is not None:
         return _INFERENCE_ENGINE
 
-    import torch
-    from spinal_ct.aospine_model import BatchedCPUInferenceEngine, DualStreamAOSpineNet
+    from spinal_ct.aospine_model import (
+        BatchedCPUInferenceEngine,
+        DualStreamAOSpineNet,
+        EnsembleCPUInferenceEngine,
+    )
+
+    base_dir = Path(models_dir)
+    if model_path is None and use_ensemble:
+        fold_paths = [base_dir / f'aospine_dualstream_fold{k}.pt' for k in range(5)]
+        if all(p.is_file() for p in fold_paths):
+            try:
+                loaded_models = []
+                for fp in fold_paths:
+                    net = DualStreamAOSpineNet()
+                    net.load_checkpoint(fp, map_location='cpu')
+                    net.eval()
+                    loaded_models.append(net)
+                _INFERENCE_ENGINE = EnsembleCPUInferenceEngine(loaded_models)
+                return _INFERENCE_ENGINE
+            except Exception as e:
+                import warnings
+                warnings.warn(
+                    f"Failed to load 5-Fold Ensemble from {base_dir}: {e}; "
+                    "falling back to single best checkpoint."
+                )
 
     if model_path is None:
-        default_pt = Path('models/aospine_dualstream_best.pt')
+        default_pt = base_dir / 'aospine_dualstream_best.pt'
         if default_pt.exists():
             model_path = default_pt
 
     if model_path and Path(model_path).exists():
         try:
-            ckpt = torch.load(str(model_path), map_location='cpu')
-            state_dict = ckpt['model_state_dict'] if isinstance(ckpt, dict) and 'model_state_dict' in ckpt else ckpt
             net = DualStreamAOSpineNet()
-            net.load_state_dict(state_dict)
+            net.load_checkpoint(model_path, map_location='cpu')
             net.eval()
             _INFERENCE_ENGINE = BatchedCPUInferenceEngine(net)
             return _INFERENCE_ENGINE

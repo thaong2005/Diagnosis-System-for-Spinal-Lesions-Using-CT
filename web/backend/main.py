@@ -320,10 +320,18 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     @application.get('/api/health')
     def health_check(request: Request) -> dict[str, Any]:
         st = _get_settings(request)
+        engine = getattr(request.app.state, 'inference_engine', None)
+        if engine is None:
+            engine_mode = 'none'
+        elif getattr(engine, 'is_ensemble', False) is True:
+            engine_mode = 'ensemble_5fold'
+        else:
+            engine_mode = 'single_best'
         return {
             'status': 'ok',
             'totalseg_available': st.totalseg_bin.is_file(),
-            'model_loaded': getattr(request.app.state, 'inference_engine', None) is not None,
+            'model_loaded': engine is not None,
+            'inference_engine_mode': engine_mode,
             'prototype_bank_loaded': getattr(request.app.state, 'prototype_bank', None) is not None,
             'api_key_required': bool(st.demo_api_key),
             'job_ttl_hours': st.job_ttl_hours,

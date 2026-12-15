@@ -655,6 +655,73 @@ class TestAOSpineRules(unittest.TestCase):
         self.assertEqual(res_rule['predicted_class'], 'B2')
         self.assertFalse(res_rule['modifier_m1'])
 
+    def test_stage2b_ep2_uniform_crush_and_pw_floor_without_a3_regression(self):
+        """Stage 2B: uniform bilateral crush & pw_floor_mm rescue A4 while asymmetric wedge remains A3."""
+        uniform_a4 = {
+            'level': 'L1', 'ha_hp_ratio': 0.92, 'hm_hp_ratio': 0.92,
+            'relative_collapse_ratio': 0.74, 'delta_posterior_mm': 2.5,
+            'isp_ratio': 1.05, 'translation_mm': 0.2,
+            'upper_endplate_deformity_mm': 0.5, 'lower_endplate_deformity_mm': 0.5,
+        }
+        p_unif = compute_anatomical_rule_probabilities(uniform_a4)
+        self.assertGreaterEqual(p_unif['p_ep2'], 0.60)
+        self.assertEqual(evaluate_aospine_decision_tree(uniform_a4)['predicted_class'], 'A4')
+
+        severe_dp_a4 = {
+            'level': 'L1', 'ha_hp_ratio': 0.49, 'hm_hp_ratio': 0.83,
+            'relative_collapse_ratio': 0.58, 'delta_posterior_mm': 3.03,
+            'isp_ratio': 1.10, 'translation_mm': 0.5,
+            'upper_endplate_deformity_mm': 1.54, 'lower_endplate_deformity_mm': 0.13,
+        }
+        p_sev = compute_anatomical_rule_probabilities(severe_dp_a4)
+        self.assertGreaterEqual(p_sev['p_ep2'], 0.60)
+
+        asym_a3 = {
+            'level': 'L1', 'ha_hp_ratio': 0.70, 'hm_hp_ratio': 0.76,
+            'relative_collapse_ratio': 0.72, 'delta_posterior_mm': 3.45,
+            'isp_ratio': 1.05, 'translation_mm': 0.5,
+            'upper_endplate_deformity_mm': 2.0, 'lower_endplate_deformity_mm': 0.5,
+        }
+        self.assertEqual(evaluate_aospine_decision_tree(asym_a3)['predicted_class'], 'A3')
+
+    def test_stage2b_probability_splitting_bias_group_a(self):
+        """Stage 2B: when P(A3)+P(A4) > P(A1)+P(A2), route to Burst with sum confidence; s_pw=0.40 stays A1."""
+        m = {
+            'level': 'L1', 'ha_hp_ratio': 0.80, 'hm_hp_ratio': 0.78,
+            'relative_collapse_ratio': 0.78, 'delta_posterior_mm': 1.8,
+            'isp_ratio': 1.05, 'translation_mm': 0.2,
+        }
+        probs_split = {
+            'p_trans': 0.05, 'p_ant_tb': 0.01, 'p_post_tb': 0.10,
+            'p_pw': 0.55, 'p_ep2': 0.50, 'p_fracture': 0.90, 'p_split': 0.0,
+        }
+        res_burst = evaluate_aospine_decision_tree(m, fused_concept_probs=probs_split)
+        self.assertIn(res_burst['predicted_class'], ('A3', 'A4'))
+        expected_conf = round(res_burst['class_probabilities']['A3'] + res_burst['class_probabilities']['A4'], 4)
+        self.assertEqual(res_burst['confidence'], expected_conf)
+
+        probs_a1 = dict(probs_split, p_pw=0.40)
+        res_a1 = evaluate_aospine_decision_tree(m, fused_concept_probs=probs_a1)
+        self.assertEqual(res_a1['predicted_class'], 'A1')
+
+    def test_stage2b_regional_bevel_excluded_from_asym_ev(self):
+        """Stage 2B: regional_2pillar thoracic bevel (dpw<1.5) excludes asym_ev=0.50, preserving true burst scores."""
+        bevel_t7 = {
+            'level': 'T7', 'q_seg': 1.0, 'ha_hp_ratio': 1.25, 'hm_hp_ratio': 2.00,
+            'relative_collapse_ratio': 0.95, 'delta_posterior_mm': 0.0,
+            'isp_ratio': 1.05, 'translation_mm': 0.3,
+        }
+        lumbar_same = dict(bevel_t7, level='L1')
+        p_t7 = {'p_trans': 0.02, 'p_ant_tb': 0.01, 'p_post_tb': 0.05, 'p_pw': 0.05, 'p_ep2': 0.05, 'p_fracture': 0.60, 'p_split': 0.0, 'p_anomaly': 0.50}
+        res_t7 = rank_and_classify_spine([bevel_t7], [dict(p_t7)])['ranked_vertebrae'][0]
+        res_l1 = rank_and_classify_spine([lumbar_same], [dict(p_t7)])['ranked_vertebrae'][0]
+        self.assertLess(res_t7['localization_score'], res_l1['localization_score'])
+
+        burst_t7 = dict(bevel_t7, delta_posterior_mm=3.8, relative_collapse_ratio=0.70)
+        p_burst = dict(p_t7, p_pw=0.90, p_fracture=0.95, p_anomaly=0.85)
+        res_b = rank_and_classify_spine([burst_t7], [p_burst])['ranked_vertebrae'][0]
+        self.assertGreater(res_b['localization_score'], 0.60)
+
 
 if __name__ == '__main__':
     unittest.main()

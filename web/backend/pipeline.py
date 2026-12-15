@@ -32,6 +32,7 @@ from scripts.run_batch_diagnosis import (
 )
 from spinal_ct.ct_io import list_ct_series, load_ct
 from spinal_ct.localization import LEVELS, render_preview, summarize_labels
+from spinal_ct.morphometry import detect_broken_spine_mask
 from spinal_ct.review import display_image, same_geometry
 from web.backend.config import Settings, get_settings
 from web.backend.job_store import JobStore
@@ -832,6 +833,11 @@ def run_diagnosis_job(
         )
         _check_cancelled()
 
+        seg_kwargs: dict[str, Any] = {}
+        mask_refined_15mm = False
+        mask_refine_reasons: list[str] = []
+        mask_refine_fallback_reason: str | None = None
+
         if mask_path is not None and Path(mask_path).is_file():
             effective_mask_path = Path(mask_path)
             seg_mode = 'precomputed'
@@ -851,7 +857,7 @@ def run_diagnosis_job(
                 message=f'Đang phân đoạn đốt sống 3D bằng TotalSegmentator ({mode_text})...',
             )
             seg_out_dir = work_dir / 'localization'
-            seg_kwargs: dict[str, Any] = {
+            seg_kwargs = {
                 'series_uid': resolved_uid,
                 'fast': use_fast,
             }
@@ -905,6 +911,66 @@ def run_diagnosis_job(
             prototype_bank=prototype_bank,
         )
 
+        if seg_mode == 'fast_3mm':
+            broken_reasons = detect_broken_spine_mask(diag_res)
+            if broken_reasons:
+                mask_refine_reasons = list(broken_reasons)
+                _check_cancelled()
+                job_store.update_job(
+                    job_id,
+                    status='segmenting',
+                    progress_pct=86,
+                    message='Phát hiện mask 3 mm bị vỡ hình học, đang tự động tinh chỉnh độ phân giải cao 1.5 mm...',
+                )
+                refine_kwargs = dict(seg_kwargs)
+                refine_kwargs['fast'] = False
+                refine_kwargs.pop('job_store', None)
+                try:
+                    refined_mask_path = _run_totalsegmentator(
+                        localize_input,
+                        work_dir / 'localization_15mm',
+                        settings,
+                        **refine_kwargs,
+                    )
+                    _check_cancelled()
+                    refined_mask_img = sitk.ReadImage(str(refined_mask_path))
+                    if not same_geometry(ct_img, refined_mask_img):
+                        raise RuntimeError('Mask 1.5 mm mới không khớp hình học CT đã chọn.')
+                    refined_diag = run_morphometry_and_classification(
+                        refined_mask_path,
+                        ct_img,
+                        patient_id=anonymized_id,
+                        inference_engine=inference_engine,
+                        prototype_bank=prototype_bank,
+                    )
+                    if refined_diag.get('ranked_vertebrae'):
+                        effective_mask_path = refined_mask_path
+                        mask_img = refined_mask_img
+                        diag_res = refined_diag
+                        seg_mode = 'fast_3mm_refined_1.5mm'
+                        mask_refined_15mm = True
+                        pred_report = _persist_mpr_artifacts(job_dir, ct_img, mask_img, effective_mask_path)
+                        if same_geometry(ct_img, mask_img):
+                            mask_img.CopyInformation(ct_img)
+                            render_preview(ct_img, mask_img, mpr_path)
+                    else:
+                        mask_refine_fallback_reason = (
+                            'EmptyRefinedDiagnosis: Không phân tích được đốt sống nào trên mask 1.5 mm.'
+                        )
+                        logger.warning(
+                            'Job %s 1.5mm refine produced empty ranked_vertebrae; keeping fast_3mm results.',
+                            job_id,
+                        )
+                except JobCancelledError:
+                    raise
+                except Exception as refine_exc:
+                    mask_refine_fallback_reason = f'{type(refine_exc).__name__}: {str(refine_exc)[:250]}'
+                    logger.warning(
+                        'Job %s auto-refine 1.5mm failed (%s); falling back to fast_3mm results.',
+                        job_id,
+                        mask_refine_fallback_reason,
+                    )
+
         ranked = diag_res.get('ranked_vertebrae') or []
         if not ranked:
             raise ValueError('Không trích xuất được đốt sống hợp lệ trong ảnh CT.')
@@ -930,6 +996,9 @@ def run_diagnosis_job(
             'has_3pillar_fusion': True,
             'evaluation_mode': 'web_hybrid_demo',
             'segmentation_mode': seg_mode,
+            'mask_refined_15mm': mask_refined_15mm,
+            'mask_refine_reasons': mask_refine_reasons,
+            'mask_refine_fallback_reason': mask_refine_fallback_reason,
             'top1_level': top1['level'],
             'top1_class': top1['predicted_class'],
             'top1_confidence': top1['confidence'],
