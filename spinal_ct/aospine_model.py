@@ -17,6 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 CONCEPT_NAMES = ['p_pw', 'p_ep2', 'p_post_tb', 'p_ant_tb', 'p_trans', 'p_fracture']
+ORDINAL_CLASSES = ('Normal', 'A1', 'A3', 'A4', 'B2', 'C')
 
 
 class DepthwiseSeparableConv2d(nn.Module):
@@ -98,9 +99,17 @@ class DualStreamAOSpineNet(nn.Module):
     - head_trans(cat([f_body, f_arch])) -> Logits for translation / dislocation P_DL(trans)
     """
 
-    def __init__(self, in_channels: int = 5, feature_dim: int = 128):
+    def __init__(
+        self,
+        in_channels: int = 5,
+        feature_dim: int = 128,
+        tb_arch_only: bool = False,
+        num_ordinal_classes: int = 6,
+    ):
         super().__init__()
         self.feature_dim = feature_dim
+        self.tb_arch_only = bool(tb_arch_only)
+        self.num_ordinal_classes = int(num_ordinal_classes)
         self.body_encoder = StreamEncoder25D(in_channels=in_channels, feature_dim=feature_dim)
         self.arch_encoder = StreamEncoder25D(in_channels=in_channels, feature_dim=feature_dim)
 
@@ -120,23 +129,60 @@ class DualStreamAOSpineNet(nn.Module):
             nn.GELU(),
             nn.Linear(64, 1),
         )
+        tb_in_dim = feature_dim if self.tb_arch_only else feature_dim * 2
         self.head_tb = nn.Sequential(
-            nn.Linear(feature_dim * 2, 64),
+            nn.Linear(tb_in_dim, 64),
             nn.GELU(),
             nn.Linear(64, 1),
         )
         self.tb_body_dropout = nn.Dropout(p=0.35)
+        self.tb_arch_dropout = nn.Dropout(p=0.20)
         self.head_trans = nn.Sequential(
             nn.Linear(feature_dim * 2, 64),
             nn.GELU(),
             nn.Linear(64, 1),
         )
+        self.head_ordinal = nn.Sequential(
+            nn.Linear(feature_dim * 2, 64),
+            nn.GELU(),
+            nn.Linear(64, self.num_ordinal_classes),
+        )
         self.is_trained_checkpoint: bool = False
 
+    def _rebuild_head_tb(self, tb_arch_only: bool) -> None:
+        """Rebuild head_tb input layer to match checkpoint architecture (128-d vs 256-d)."""
+        ref_param = next(self.head_tb.parameters())
+        tb_in_dim = self.feature_dim if tb_arch_only else self.feature_dim * 2
+        self.head_tb = nn.Sequential(
+            nn.Linear(tb_in_dim, 64),
+            nn.GELU(),
+            nn.Linear(64, 1),
+        ).to(device=ref_param.device, dtype=ref_param.dtype)
+        self.tb_arch_only = tb_arch_only
+
     def load_checkpoint(self, checkpoint_path: str | Path, map_location: str = 'cpu') -> None:
-        """Load model state_dict from a trained checkpoint file."""
-        state_dict = torch.load(checkpoint_path, map_location=map_location)
-        self.load_state_dict(state_dict)
+        """Load model state_dict from a trained checkpoint file with legacy compatibility."""
+        ckpt = torch.load(checkpoint_path, map_location=map_location)
+        state_dict = ckpt['model_state_dict'] if isinstance(ckpt, dict) and 'model_state_dict' in ckpt else ckpt
+
+        tb_w = state_dict.get('head_tb.0.weight')
+        if tb_w is not None:
+            in_dim = int(tb_w.shape[1])
+            if in_dim == self.feature_dim and not self.tb_arch_only:
+                self._rebuild_head_tb(True)
+            elif in_dim == self.feature_dim * 2 and self.tb_arch_only:
+                self._rebuild_head_tb(False)
+
+        if 'head_ordinal.0.weight' in state_dict:
+            self.load_state_dict(state_dict, strict=True)
+        else:
+            incompat = self.load_state_dict(state_dict, strict=False)
+            non_ord_missing = [k for k in incompat.missing_keys if not k.startswith('head_ordinal.')]
+            if non_ord_missing or incompat.unexpected_keys:
+                raise RuntimeError(
+                    f"Checkpoint mismatch in {checkpoint_path}: "
+                    f"missing={non_ord_missing}, unexpected={incompat.unexpected_keys}"
+                )
         self.is_trained_checkpoint = True
 
     def forward(
@@ -161,13 +207,17 @@ class DualStreamAOSpineNet(nn.Module):
         f_body = self.body_encoder(body_roi)
         f_arch = self.arch_encoder(arch_roi)
         f_joint = torch.cat([f_body, f_arch], dim=-1)
-        f_tb_joint = torch.cat([self.tb_body_dropout(f_body), f_arch], dim=-1)
 
         logits_pw = self.head_pw(f_body)
         logits_ep2 = self.head_ep2(f_body)
         logits_fracture = self.head_fracture(f_body)
-        logits_tb = self.head_tb(f_tb_joint)
+        if self.tb_arch_only:
+            logits_tb = self.head_tb(self.tb_arch_dropout(f_arch))
+        else:
+            f_tb_joint = torch.cat([self.tb_body_dropout(f_body), f_arch], dim=-1)
+            logits_tb = self.head_tb(f_tb_joint)
         logits_trans = self.head_trans(f_joint)
+        logits_ordinal = self.head_ordinal(f_joint)
 
         return {
             'logits_pw': logits_pw,
@@ -175,6 +225,7 @@ class DualStreamAOSpineNet(nn.Module):
             'logits_fracture': logits_fracture,
             'logits_tb': logits_tb,
             'logits_trans': logits_trans,
+            'logits_ordinal': logits_ordinal,
             'f_body': f_body,
             'f_arch': f_arch,
         }
@@ -244,12 +295,49 @@ class DualStreamAOSpineNet(nn.Module):
         return results
 
 
+class AsymmetricEMDSquaredLoss(nn.Module):
+    """Asymmetric Squared Earth Mover's Distance loss for ordinal AO Spine severity.
+
+    Penalizes under-triage (predicting milder class than true severity) by
+    `under_triage_alpha` relative to over-triage. Ignores targets outside [0, K-1] (e.g. -1).
+    Supports optional `normal_weight` down-weighting for class 0 ('Normal').
+    """
+
+    def __init__(self, under_triage_alpha: float = 1.5, normal_weight: float = 1.0):
+        super().__init__()
+        self.under_triage_alpha = float(under_triage_alpha)
+        self.normal_weight = float(normal_weight)
+
+    def forward(self, logits_ordinal: torch.Tensor, y_ordinal: torch.Tensor) -> torch.Tensor:
+        num_classes = logits_ordinal.shape[-1]
+        y_ord = y_ordinal.view(-1)
+        valid = (y_ord >= 0) & (y_ord < num_classes)
+        if not bool(valid.any()):
+            return logits_ordinal.sum() * 0.0
+
+        y_valid = y_ord[valid].long()
+        p = F.softmax(logits_ordinal[valid], dim=-1)
+        cdf_pred = torch.cumsum(p, dim=-1)
+        cdf_true = torch.cumsum(
+            F.one_hot(y_valid, num_classes=num_classes).float(),
+            dim=-1,
+        )
+        diff = cdf_pred - cdf_true
+        w_dir = torch.where(diff > 0, self.under_triage_alpha, 1.0)
+        sample_losses = (w_dir * (diff ** 2)).sum(dim=-1)
+        if self.normal_weight != 1.0:
+            w_sample = torch.where(y_valid == 0, self.normal_weight, 1.0)
+            return (w_sample * sample_losses).sum() / w_sample.sum().clamp_min(1e-6)
+        return sample_losses.mean()
+
+
 class MaskedMultiConceptLoss(nn.Module):
     """Multi-task binary loss masked by anatomical concept supervision validity.
 
     Supervises:
     - [p_pw, p_ep2, p_tb, p_trans] using concept_mask [m_pw, m_ep2, m_tb, m_trans]
     - Optional is_fractured supervision for head_fracture.
+    - Optional auxiliary ordinal severity supervision via AsymmetricEMDSquaredLoss.
 
     Elements where concept_mask == 0 produce 0 loss and receive no gradient backpropagation.
     Supports optional positive class weighting for class imbalance.
@@ -262,11 +350,19 @@ class MaskedMultiConceptLoss(nn.Module):
         pos_weight_frac: float | torch.Tensor | None = None,
         hard_negative_weight: float = 1.0,
         normal_concept_weight: float = 1.0,
+        ordinal_weight: float = 0.0,
+        ordinal_under_triage_alpha: float = 1.5,
     ):
         super().__init__()
         self.fracture_weight = fracture_weight
         self.hard_negative_weight = float(hard_negative_weight)
         self.normal_concept_weight = float(normal_concept_weight)
+        self.ordinal_weight = float(ordinal_weight)
+        self.ordinal_under_triage_alpha = float(ordinal_under_triage_alpha)
+        self.ordinal_loss_fn = AsymmetricEMDSquaredLoss(
+            under_triage_alpha=self.ordinal_under_triage_alpha,
+            normal_weight=self.normal_concept_weight,
+        )
         if pos_weight_concepts is not None:
             self.register_buffer('pos_weight_concepts', pos_weight_concepts.clone().detach().float())
         else:
@@ -287,6 +383,7 @@ class MaskedMultiConceptLoss(nn.Module):
         y_concepts: torch.Tensor,
         concept_mask: torch.Tensor,
         is_fractured: torch.Tensor | None = None,
+        y_ordinal: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute masked multi-concept cross entropy.
 
@@ -338,6 +435,7 @@ class MaskedMultiConceptLoss(nn.Module):
         else:
             loss_concepts = torch.tensor(0.0, device=logits_stack.device, requires_grad=True)
 
+        total_loss = loss_concepts
         if is_fractured is not None:
             frac_target = is_fractured.float()
             if frac_target.ndim == 1:
@@ -348,9 +446,13 @@ class MaskedMultiConceptLoss(nn.Module):
                 frac_target,
                 pos_weight=pw_f,
             )
-            return loss_concepts + self.fracture_weight * loss_frac
+            total_loss = total_loss + self.fracture_weight * loss_frac
 
-        return loss_concepts
+        if self.ordinal_weight > 0.0 and y_ordinal is not None and 'logits_ordinal' in logits_dict:
+            loss_ord = self.ordinal_loss_fn(logits_dict['logits_ordinal'], y_ordinal.to(logits_stack.device))
+            total_loss = total_loss + self.ordinal_weight * loss_ord
+
+        return total_loss
 
 
 class BatchedCPUInferenceEngine:

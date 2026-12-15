@@ -1775,7 +1775,6 @@ def get_aospine_inference_engine(model_path: str | Path | None = None):
     if _INFERENCE_ENGINE is not None:
         return _INFERENCE_ENGINE
 
-    import torch
     from spinal_ct.aospine_model import BatchedCPUInferenceEngine, DualStreamAOSpineNet
 
     if model_path is None:
@@ -1785,10 +1784,8 @@ def get_aospine_inference_engine(model_path: str | Path | None = None):
 
     if model_path and Path(model_path).exists():
         try:
-            ckpt = torch.load(str(model_path), map_location='cpu')
-            state_dict = ckpt['model_state_dict'] if isinstance(ckpt, dict) and 'model_state_dict' in ckpt else ckpt
             net = DualStreamAOSpineNet()
-            net.load_state_dict(state_dict)
+            net.load_checkpoint(model_path, map_location='cpu')
             net.eval()
             _INFERENCE_ENGINE = BatchedCPUInferenceEngine(net)
             return _INFERENCE_ENGINE

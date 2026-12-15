@@ -29,8 +29,27 @@ from scripts.prepare_aospine_dataset import map_aospine_to_concepts
 from spinal_ct.aospine_model import (
     DualStreamAOSpineNet,
     MaskedMultiConceptLoss,
+    ORDINAL_CLASSES,
     export_to_onnx,
 )
+
+
+def map_aospine_to_ordinal_index(cls_name: str) -> int:
+    """Map AO Spine class label to ordinal index in ORDINAL_CLASSES, or -1 if ignored."""
+    c = str(cls_name).strip().upper()
+    if c in ('NORMAL', 'A0', 'NONE'):
+        return ORDINAL_CLASSES.index('Normal')
+    if c in ('A1', 'A2'):
+        return ORDINAL_CLASSES.index('A1')
+    if c == 'A3':
+        return ORDINAL_CLASSES.index('A3')
+    if c == 'A4':
+        return ORDINAL_CLASSES.index('A4')
+    if c == 'B2':
+        return ORDINAL_CLASSES.index('B2')
+    if c == 'C':
+        return ORDINAL_CLASSES.index('C')
+    return -1
 
 
 def generate_anatomical_dual_roi_sample(
@@ -264,6 +283,7 @@ class AOSpineDualROIDataset(Dataset):
         y_concepts = torch.tensor(target['y_concepts'], dtype=torch.float32)
         concept_mask = torch.tensor(target['concept_mask'], dtype=torch.float32)
         is_fractured = torch.tensor(target['is_fractured'], dtype=torch.float32)
+        y_ordinal = torch.tensor(map_aospine_to_ordinal_index(cls_name), dtype=torch.long)
 
         return {
             'body_roi': body_t,
@@ -271,6 +291,7 @@ class AOSpineDualROIDataset(Dataset):
             'y_concepts': y_concepts,
             'concept_mask': concept_mask,
             'is_fractured': is_fractured,
+            'y_ordinal': y_ordinal,
             'cls_name': cls_name,
             'sample_id': sample_id,
         }
@@ -297,7 +318,12 @@ def train_epoch(
 
         optimizer.zero_grad()
         out = model(b_roi, a_roi)
-        loss = criterion(out, y_c, mask, is_frac)
+        y_ord = (
+            batch['y_ordinal'].to(device)
+            if getattr(criterion, 'ordinal_weight', 0.0) > 0.0 and 'y_ordinal' in batch
+            else None
+        )
+        loss = criterion(out, y_c, mask, is_frac, y_ordinal=y_ord)
         loss.backward()
         optimizer.step()
 
@@ -327,7 +353,12 @@ def evaluate_epoch(
         is_frac = batch['is_fractured'].to(device)
 
         out = model(b_roi, a_roi)
-        loss = criterion(out, y_c, mask, is_frac)
+        y_ord = (
+            batch['y_ordinal'].to(device)
+            if getattr(criterion, 'ordinal_weight', 0.0) > 0.0 and 'y_ordinal' in batch
+            else None
+        )
+        loss = criterion(out, y_c, mask, is_frac, y_ordinal=y_ord)
 
         total_loss += float(loss.item())
         steps += 1
@@ -385,6 +416,9 @@ def train_aospine_dualstream(
     device_name: str = 'auto',
     smoke_test: bool = False,
     seed: int = 42,
+    tb_arch_only: bool = False,
+    ordinal_weight: float = 0.0,
+    ordinal_under_triage_alpha: float = 1.5,
 ) -> dict[str, Any]:
     """Train DualStreamAOSpineNet on patient-stratified split and export model.
 
@@ -559,13 +593,19 @@ def train_aospine_dualstream(
     pos_weight_concepts = torch.tensor(pw_c, dtype=torch.float32)
     print(f"  Concept pos_weights [pw, ep2, tb, trans]: {[round(x, 3) for x in pw_c]} (hard_neg_w={hard_neg_w}, normal_w={normal_concept_w})")
 
-    model = DualStreamAOSpineNet(in_channels=5, feature_dim=128).to(device)
+    model = DualStreamAOSpineNet(
+        in_channels=5,
+        feature_dim=128,
+        tb_arch_only=tb_arch_only,
+    ).to(device)
     criterion = MaskedMultiConceptLoss(
         fracture_weight=0.5,
         pos_weight_concepts=pos_weight_concepts,
         pos_weight_frac=pos_weight_frac,
         hard_negative_weight=hard_neg_w,
         normal_concept_weight=normal_concept_w,
+        ordinal_weight=ordinal_weight,
+        ordinal_under_triage_alpha=ordinal_under_triage_alpha,
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
@@ -632,6 +672,9 @@ def train_aospine_dualstream(
         'epoch_losses': epoch_losses,
         'val_concept_separation': concept_sep,
         'pos_weight_concepts': [round(float(x), 4) for x in pos_weight_concepts.tolist()],
+        'tb_arch_only': bool(tb_arch_only),
+        'ordinal_weight': float(ordinal_weight),
+        'ordinal_under_triage_alpha': float(ordinal_under_triage_alpha),
         'is_trained_checkpoint': True,
     }
 
@@ -646,6 +689,9 @@ def train_all_folds(
     device_name: str = 'auto',
     smoke_test: bool = False,
     seed: int = 42,
+    tb_arch_only: bool = False,
+    ordinal_weight: float = 0.0,
+    ordinal_under_triage_alpha: float = 1.5,
 ) -> dict[str, Any]:
     """Train DualStreamAOSpineNet across all 5 folds with zero patient leakage."""
     import shutil
@@ -675,6 +721,9 @@ def train_all_folds(
             device_name=device_name,
             smoke_test=smoke_test,
             seed=seed + fid * 100,
+            tb_arch_only=tb_arch_only,
+            ordinal_weight=ordinal_weight,
+            ordinal_under_triage_alpha=ordinal_under_triage_alpha,
         )
         summaries.append(summary)
 
@@ -689,7 +738,7 @@ def train_all_folds(
     shutil.copyfile(best_fold_model, best_model_pt)
 
     # Re-export clean ONNX for best model
-    best_net = DualStreamAOSpineNet(in_channels=5, feature_dim=128)
+    best_net = DualStreamAOSpineNet(in_channels=5, feature_dim=128, tb_arch_only=tb_arch_only)
     best_net.load_checkpoint(best_model_pt)
     export_to_onnx(best_net.cpu(), best_model_onnx, batch_size=8)
 
@@ -726,6 +775,9 @@ def train_all_folds(
         'best_overall_val_loss': best_overall_val_loss,
         'best_model_path': str(best_model_pt),
         'best_onnx_path': str(best_model_onnx),
+        'tb_arch_only': bool(tb_arch_only),
+        'ordinal_weight': float(ordinal_weight),
+        'ordinal_under_triage_alpha': float(ordinal_under_triage_alpha),
         'mean_val_concept_separation': mean_concept_sep,
         'fold_summaries': summaries,
     }
@@ -749,18 +801,26 @@ def main() -> int:
     parser.add_argument('--smoke-test', action='store_true', help="Run rapid smoke test.")
     parser.add_argument('--device', type=str, default='auto', help="'auto', 'cpu', or 'cuda'.")
     parser.add_argument('--seed', type=int, default=42, help="Seed.")
+    parser.add_argument('--tb-arch-only', action='store_true', help="Isolate head_tb to posterior arch features only.")
+    parser.add_argument('--ordinal-weight', type=float, default=0.0, help="Auxiliary Asymmetric EMD^2 ordinal loss weight.")
+    parser.add_argument('--ordinal-under-alpha', type=float, default=1.5, help="Under-triage penalty multiplier for Asymmetric EMD^2.")
+    parser.add_argument('--models-dir', type=str, default=None, help="Optional target directory for --all-folds outputs.")
     args = parser.parse_args()
 
     if args.all_folds:
+        target_models_dir = Path(args.models_dir) if args.models_dir else Path(args.output_model).parent
         train_all_folds(
             splits_file=args.splits,
-            models_dir=Path(args.output_model).parent,
+            models_dir=target_models_dir,
             epochs=args.epochs,
             batch_size=args.batch_size,
             lr=args.lr,
             device_name=args.device,
             smoke_test=args.smoke_test,
             seed=args.seed,
+            tb_arch_only=args.tb_arch_only,
+            ordinal_weight=args.ordinal_weight,
+            ordinal_under_triage_alpha=args.ordinal_under_alpha,
         )
     else:
         train_aospine_dualstream(
@@ -774,6 +834,9 @@ def main() -> int:
             device_name=args.device,
             smoke_test=args.smoke_test,
             seed=args.seed,
+            tb_arch_only=args.tb_arch_only,
+            ordinal_weight=args.ordinal_weight,
+            ordinal_under_triage_alpha=args.ordinal_under_alpha,
         )
     return 0
 
