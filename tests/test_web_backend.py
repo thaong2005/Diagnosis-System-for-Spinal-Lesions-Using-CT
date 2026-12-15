@@ -203,11 +203,22 @@ class WebBackendTests(unittest.TestCase):
                 body = resp.json()
                 self.assertEqual(body['status'], 'ok')
                 self.assertTrue(body['model_loaded'])
+                self.assertEqual(body['inference_engine_mode'], 'single_best')
                 self.assertTrue(body['prototype_bank_loaded'])
                 self.assertFalse(body['api_key_required'])
                 self.assertEqual(body['job_ttl_hours'], 2.0)
                 p_eng.assert_called_once()
                 p_bank.assert_called_once()
+
+                fake_engine.is_ensemble = True
+                ens_body = client.get('/api/health').json()
+                self.assertTrue(ens_body['model_loaded'])
+                self.assertEqual(ens_body['inference_engine_mode'], 'ensemble_5fold')
+
+                app.state.inference_engine = None
+                none_body = client.get('/api/health').json()
+                self.assertFalse(none_body['model_loaded'])
+                self.assertEqual(none_body['inference_engine_mode'], 'none')
 
     def test_api_key_protection_blocks_unauthorized_and_allows_valid_key(self):
         settings = self._make_settings(demo_api_key='secret-demo-token')
@@ -1146,6 +1157,126 @@ class WebBackendTests(unittest.TestCase):
             body_old = res_old.json()
             self.assertAlmostEqual(body_old['patient_summary']['localization_score'], 0.42)
             self.assertAlmostEqual(body_old['ranked_vertebrae'][0]['localization_score'], 0.42)
+
+    def test_web_auto_refine_15mm_success_on_broken_fast_mask(self):
+        """Stage 3B: fast=True job with broken 3mm mask auto-refines at 1.5mm and updates result."""
+        ct_path, mask_path = _make_synthetic_ct_and_mask(self.root)
+        raw_bytes = ct_path.read_bytes()
+        expected_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+        settings = self._make_settings()
+        app = create_app(settings)
+
+        seen_fast_flags: list[bool | None] = []
+
+        def fake_seg(_localize_input, seg_out_dir, _settings, series_uid=None, fast=None):
+            seen_fast_flags.append(fast)
+            seg_out_dir.mkdir(parents=True, exist_ok=True)
+            out_mask = seg_out_dir / 'vertebrae.nii.gz'
+            out_mask.write_bytes(mask_path.read_bytes())
+            return out_mask
+
+        broken_diag = _fake_diagnosis_result('T12', 'A4')
+        broken_diag['ranked_vertebrae'][0]['raw_metrics']['relative_collapse_ratio'] = 0.20
+        broken_diag['ranked_vertebrae'][0]['fusion_diagnostics'] = {'q_seg': 0.25}
+
+        refined_diag = _fake_diagnosis_result('T12', 'A3')
+        refined_diag['ranked_vertebrae'][0]['raw_metrics']['relative_collapse_ratio'] = 0.72
+        refined_diag['ranked_vertebrae'][0]['fusion_diagnostics'] = {'q_seg': 0.92}
+
+        with (
+            patch('web.backend.main.get_aospine_inference_engine', return_value=None),
+            patch('web.backend.main.get_aospine_prototype_bank', return_value=None),
+            patch('web.backend.pipeline._run_totalsegmentator', side_effect=fake_seg),
+            patch('web.backend.pipeline.run_morphometry_and_classification', side_effect=[broken_diag, refined_diag]),
+            TestClient(app) as client,
+        ):
+            init_resp = client.post(
+                '/api/uploads/init',
+                json={'filename': 'study_broken.nii.gz', 'total_size': len(raw_bytes), 'total_chunks': 1},
+            )
+            self.assertEqual(init_resp.status_code, 200, init_resp.text)
+            upload_id = init_resp.json()['upload_id']
+            put_resp = client.put(f'/api/uploads/{upload_id}/chunk/0', content=raw_bytes)
+            self.assertEqual(put_resp.status_code, 200)
+
+            comp = client.post(
+                f'/api/uploads/{upload_id}/complete',
+                json={'case_label': 'Ca Auto Refine OK', 'sha256': expected_sha256, 'fast': True},
+            )
+            self.assertEqual(comp.status_code, 200, comp.text)
+            job_id = comp.json()['job_id']
+
+            job_state = self._wait_job_terminal(client, job_id)
+            self.assertEqual(job_state['status'], 'completed', job_state)
+            self.assertEqual(seen_fast_flags, [True, False])
+
+            res_json = client.get(f'/api/jobs/{job_id}/result').json()
+            self.assertEqual(res_json['segmentation_mode'], 'fast_3mm_refined_1.5mm')
+            self.assertTrue(res_json['mask_refined_15mm'])
+            self.assertGreaterEqual(len(res_json['mask_refine_reasons']), 1)
+            self.assertIsNone(res_json['mask_refine_fallback_reason'])
+            self.assertEqual(res_json['top1_level'], 'T12')
+            self.assertEqual(res_json['top1_class'], 'A3')
+
+    def test_web_auto_refine_15mm_graceful_fallback_on_error(self):
+        """Stage 3B: failed 1.5mm auto-refine falls back cleanly to fast_3mm results without failing job."""
+        ct_path, mask_path = _make_synthetic_ct_and_mask(self.root)
+        raw_bytes = ct_path.read_bytes()
+        expected_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+        settings = self._make_settings()
+        app = create_app(settings)
+
+        seen_fast_flags: list[bool | None] = []
+
+        def fake_seg_with_timeout(_localize_input, seg_out_dir, _settings, series_uid=None, fast=None):
+            seen_fast_flags.append(fast)
+            if fast is False:
+                raise TimeoutError('1.5mm timed out')
+            seg_out_dir.mkdir(parents=True, exist_ok=True)
+            out_mask = seg_out_dir / 'vertebrae.nii.gz'
+            out_mask.write_bytes(mask_path.read_bytes())
+            return out_mask
+
+        broken_diag = _fake_diagnosis_result('T12', 'A4')
+        broken_diag['ranked_vertebrae'][0]['raw_metrics']['relative_collapse_ratio'] = 0.20
+        broken_diag['ranked_vertebrae'][0]['fusion_diagnostics'] = {'q_seg': 0.25}
+
+        with (
+            patch('web.backend.main.get_aospine_inference_engine', return_value=None),
+            patch('web.backend.main.get_aospine_prototype_bank', return_value=None),
+            patch('web.backend.pipeline._run_totalsegmentator', side_effect=fake_seg_with_timeout),
+            patch('web.backend.pipeline.run_morphometry_and_classification', return_value=broken_diag),
+            TestClient(app) as client,
+        ):
+            init_resp = client.post(
+                '/api/uploads/init',
+                json={'filename': 'study_fallback.nii.gz', 'total_size': len(raw_bytes), 'total_chunks': 1},
+            )
+            self.assertEqual(init_resp.status_code, 200, init_resp.text)
+            upload_id = init_resp.json()['upload_id']
+            put_resp = client.put(f'/api/uploads/{upload_id}/chunk/0', content=raw_bytes)
+            self.assertEqual(put_resp.status_code, 200)
+
+            comp = client.post(
+                f'/api/uploads/{upload_id}/complete',
+                json={'case_label': 'Ca Auto Refine Fallback', 'sha256': expected_sha256, 'fast': True},
+            )
+            self.assertEqual(comp.status_code, 200, comp.text)
+            job_id = comp.json()['job_id']
+
+            job_state = self._wait_job_terminal(client, job_id)
+            self.assertEqual(job_state['status'], 'completed', job_state)
+            self.assertEqual(seen_fast_flags, [True, False])
+
+            res_json = client.get(f'/api/jobs/{job_id}/result').json()
+            self.assertEqual(res_json['segmentation_mode'], 'fast_3mm')
+            self.assertFalse(res_json['mask_refined_15mm'])
+            self.assertGreaterEqual(len(res_json['mask_refine_reasons']), 1)
+            self.assertIn('TimeoutError', res_json['mask_refine_fallback_reason'] or '')
+            self.assertEqual(res_json['top1_level'], 'T12')
+            self.assertEqual(res_json['top1_class'], 'A4')
 
 
 if __name__ == '__main__':

@@ -53,6 +53,7 @@ from spinal_ct.morphometry import (
     measure_heights,
     measure_posterior_wall_retropulsion,
     compute_intervertebral_metrics,
+    detect_broken_spine_mask,
 )
 from spinal_ct.aospine_fusion import fuse_and_classify_spine
 from spinal_ct.aospine_rules import rank_and_classify_spine
@@ -368,61 +369,6 @@ def run_morphometry_and_classification(
     return ranked
 
 
-def detect_broken_spine_mask(diag_res: dict[str, Any]) -> list[str]:
-    """Detect mask discontinuities using vertebral geometry only."""
-    ranked_vertebrae = diag_res.get('ranked_vertebrae') or []
-    valid_by_level: dict[str, dict[str, Any]] = {}
-    for vertebra in ranked_vertebrae:
-        level = str(vertebra.get('level', '')).upper()
-        if level not in AOSPINE_TARGET_LEVELS:
-            continue
-        raw_metrics = vertebra.get('raw_metrics') or {}
-        if (
-            vertebra.get('is_fov_truncated', raw_metrics.get('is_fov_truncated', False))
-            or vertebra.get('predicted_class') == 'Ngoài vùng khảo sát (Chạm biên CT)'
-            or level in ANATOMICAL_REFERENCE_LEVELS
-            or vertebra.get('ai_mode') == 'anatomical_reference'
-        ):
-            continue
-        valid_by_level[level] = vertebra
-
-    reasons: list[str] = []
-    for level in AOSPINE_TARGET_LEVELS:
-        vertebra = valid_by_level.get(level)
-        if vertebra is None:
-            continue
-        raw_metrics = vertebra.get('raw_metrics') or {}
-        fusion_diagnostics = vertebra.get('fusion_diagnostics') or {}
-        q_seg = float(fusion_diagnostics.get('q_seg', 1.0))
-        rel_coll = float(raw_metrics.get('relative_collapse_ratio', 1.0))
-        ha_hp = float(raw_metrics.get('ha_hp_ratio', 1.0))
-        hm_hp = float(raw_metrics.get('hm_hp_ratio', 1.0))
-
-        if q_seg < 0.40:
-            reasons.append(f'{level}: q_seg={q_seg:.3f} < 0.40')
-        if rel_coll < 0.25:
-            reasons.append(f'{level}: relative_collapse_ratio={rel_coll:.3f} < 0.25')
-        if ha_hp > 1.80:
-            reasons.append(f'{level}: ha_hp_ratio={ha_hp:.3f} > 1.80')
-        if hm_hp > 1.80:
-            reasons.append(f'{level}: hm_hp_ratio={hm_hp:.3f} > 1.80')
-
-    present_levels = [level for level in AOSPINE_TARGET_LEVELS if level in valid_by_level]
-    if len(present_levels) > 1:
-        first_idx = AOSPINE_TARGET_LEVELS.index(present_levels[0])
-        last_idx = AOSPINE_TARGET_LEVELS.index(present_levels[-1])
-        missing_levels = [
-            level for level in AOSPINE_TARGET_LEVELS[first_idx:last_idx + 1]
-            if level not in valid_by_level
-        ]
-        if missing_levels:
-            reasons.append(
-                f"Khuyết đốt nội bộ trong chuỗi T10–L5: {', '.join(missing_levels)}"
-            )
-
-    return reasons
-
-
 def load_ground_truth_map(gt_path: Path) -> dict[str, dict[str, Any]]:
     """Load ground truth mapping from data ngay 27.09.2026.csv."""
     gt_map: dict[str, dict[str, Any]] = {}
@@ -715,6 +661,7 @@ def run_batch_diagnosis(
     levels_scope: str = 'all',
     auto_refine_broken_mask: bool = False,
     existing_masks_only: bool = False,
+    single_best: bool = False,
 ) -> dict[str, Any]:
     """Run batch diagnosis in Production mode or strict 5-Fold Out-Of-Fold (OOF) mode."""
     import spinal_ct.morphometry as morph_mod
@@ -727,6 +674,7 @@ def run_batch_diagnosis(
     splits_data: dict[str, Any] | None = None
     oof_engines_by_fold: dict[int, Any] = {}
     oof_banks_by_fold: dict[int, Any] = {}
+    prod_engine: Any = None
 
     if oof:
         sp_file = Path(splits_path)
@@ -736,6 +684,28 @@ def run_batch_diagnosis(
         # Strict singleton isolation: clear any lingering globals prior to OOF evaluation
         morph_mod._INFERENCE_ENGINE = None
         morph_mod._PROTOTYPE_BANK = None
+        inference_engine_mode = 'oof_single_fold'
+    else:
+        morph_mod._INFERENCE_ENGINE = None
+        if single_best:
+            best_pt = Path(models_dir) / 'aospine_dualstream_best.pt'
+            prod_engine = morph_mod.get_aospine_inference_engine(
+                model_path=best_pt,
+                use_ensemble=False,
+                models_dir=models_dir,
+            )
+            inference_engine_mode = 'single_best' if prod_engine is not None else 'none'
+        else:
+            prod_engine = morph_mod.get_aospine_inference_engine(
+                use_ensemble=True,
+                models_dir=models_dir,
+            )
+            if getattr(prod_engine, 'is_ensemble', False) is True:
+                inference_engine_mode = 'ensemble_5fold'
+            elif prod_engine is not None:
+                inference_engine_mode = 'single_best'
+            else:
+                inference_engine_mode = 'none'
 
     raw_categories = list(categories) if categories is not None else list(DEFAULT_RAW_CATEGORIES)
     patients: list[tuple[str, Path]] = []
@@ -847,6 +817,8 @@ def run_batch_diagnosis(
                     raise RuntimeError(
                         f"Patient Leakage Violation: '{clean_slug}' found in trained_patient_ids of Fold {fold_id}!"
                     )
+            else:
+                fold_engine = prod_engine
 
             # 1. Select series matching mask geometry
             selected_series = select_best_series(p_dir, mask_path=best_mask)
@@ -1075,6 +1047,7 @@ def run_batch_diagnosis(
                 'has_data': True,
                 'has_3pillar_fusion': True,
                 'evaluation_mode': '5fold_oof' if oof else 'production',
+                'diagnosis_seconds': round(float(elapsed_diag), 4),
                 'oof_fold_id': fold_id,
                 'oof_rare_challenge': is_rare_challenge,
                 'top1_level': top1['level'],
@@ -1262,8 +1235,17 @@ def run_batch_diagnosis(
         summary_file = out_eval_dir / default_name
 
     summary_file.parent.mkdir(parents=True, exist_ok=True)
+    diag_secs = [
+        float(r['diagnosis']['diagnosis_seconds'])
+        for r in results
+        if isinstance(r.get('diagnosis'), dict) and r['diagnosis'].get('diagnosis_seconds') is not None
+    ]
+    mean_diagnosis_seconds = round(float(np.mean(diag_secs)), 4) if diag_secs else None
+
     summary_payload = {
         'evaluation_mode': '5fold_oof' if oof else 'production',
+        'inference_engine_mode': inference_engine_mode,
+        'mean_diagnosis_seconds': mean_diagnosis_seconds,
         'levels_scope': levels_scope,
         'singleton_isolated': singleton_isolated,
         'skipped_unlabeled_oof': skipped_unlabeled_oof,
@@ -1334,6 +1316,7 @@ def main():
     parser.add_argument('--levels-scope', choices=['all', 't10-l5'], default='all', help='Vertebra scope: all (C1-S1) or t10-l5')
     parser.add_argument('--auto-refine-broken-mask', action='store_true', default=False, help='Re-segment broken fast masks at 1.5 mm resolution')
     parser.add_argument('--existing-masks-only', action='store_true', default=False, help='Only run diagnosis on patients that already have segmentation masks')
+    parser.add_argument('--single-best', action='store_true', default=False, help='Use single best checkpoint instead of 5-fold ensemble in Production mode')
     parser.add_argument('--output', type=str, default=None, help='Optional output summary JSON path')
     args = parser.parse_args()
 
@@ -1350,6 +1333,7 @@ def main():
         levels_scope=args.levels_scope,
         auto_refine_broken_mask=args.auto_refine_broken_mask,
         existing_masks_only=args.existing_masks_only,
+        single_best=args.single_best,
     )
 
 

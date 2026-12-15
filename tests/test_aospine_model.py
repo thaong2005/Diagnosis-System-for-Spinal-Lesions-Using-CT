@@ -8,9 +8,11 @@ import onnx
 import torch
 
 from spinal_ct.aospine_model import (
+    CONCEPT_NAMES,
     AsymmetricEMDSquaredLoss,
     BatchedCPUInferenceEngine,
     DualStreamAOSpineNet,
+    EnsembleCPUInferenceEngine,
     MaskedMultiConceptLoss,
     export_to_onnx,
 )
@@ -344,6 +346,71 @@ class TestAOSpineModel(unittest.TestCase):
         loss_norm_only = float(emd_fn(logits_over, torch.tensor([0], dtype=torch.long)).item())
         expected_weighted = (0.50 * loss_norm_only + 1.0 * loss_under) / 1.50
         self.assertAlmostEqual(float(emd_norm_w(logits_batch, y_batch).item()), expected_weighted, places=4)
+
+    def test_ensemble_cpu_inference_engine_exact_mean_and_latency(self):
+        """Stage 3B: EnsembleCPUInferenceEngine averages member probabilities and runs B=8 < 1.0s."""
+        with self.assertRaises(ValueError):
+            EnsembleCPUInferenceEngine([])
+
+        models = []
+        for seed in (11, 22, 33):
+            torch.manual_seed(seed)
+            m = DualStreamAOSpineNet(in_channels=5, feature_dim=32)
+            models.append(m)
+
+        rng = np.random.default_rng(7)
+        bodies = rng.normal(size=(8, 5, 128, 128)).astype(np.float32)
+        arches = rng.normal(size=(8, 5, 128, 128)).astype(np.float32)
+
+        member_outputs = [BatchedCPUInferenceEngine(m).predict_batch(bodies, arches)[0] for m in models]
+        ens = EnsembleCPUInferenceEngine(models)
+        self.assertTrue(ens.is_ensemble)
+        self.assertEqual(ens.num_models, 3)
+
+        ens_probs, latency = ens.predict_batch(bodies, arches)
+        self.assertEqual(len(ens_probs), 8)
+        self.assertLess(latency, 1.0, f"Ensemble B=8 CPU latency too high: {latency:.3f}s")
+
+        for i in range(8):
+            for key in CONCEPT_NAMES:
+                expected_mean = round(
+                    float(np.clip(sum(mo[i][key] for mo in member_outputs) / 3.0, 0.01, 0.99)),
+                    4,
+                )
+                self.assertAlmostEqual(ens_probs[i][key], expected_mean, places=4)
+                self.assertGreaterEqual(ens_probs[i][key], 0.01)
+                self.assertLessEqual(ens_probs[i][key], 0.99)
+
+    def test_get_aospine_inference_engine_ensemble_and_graceful_fallback(self):
+        """Stage 3B: get_aospine_inference_engine loads 5-fold ensemble and falls back when a fold is missing."""
+        import spinal_ct.morphometry as morph_mod
+
+        prev_engine = morph_mod._INFERENCE_ENGINE
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                for k in range(5):
+                    torch.manual_seed(100 + k)
+                    net = DualStreamAOSpineNet(in_channels=5, feature_dim=128)
+                    torch.save(net.state_dict(), tmp / f'aospine_dualstream_fold{k}.pt')
+                torch.manual_seed(200)
+                best_net = DualStreamAOSpineNet(in_channels=5, feature_dim=128)
+                torch.save(best_net.state_dict(), tmp / 'aospine_dualstream_best.pt')
+
+                morph_mod._INFERENCE_ENGINE = None
+                eng_ens = morph_mod.get_aospine_inference_engine(models_dir=tmp)
+                self.assertIsInstance(eng_ens, EnsembleCPUInferenceEngine)
+                self.assertTrue(eng_ens.is_ensemble)
+                self.assertEqual(eng_ens.num_models, 5)
+
+                # Remove one fold -> graceful fallback to single best checkpoint
+                (tmp / 'aospine_dualstream_fold4.pt').unlink()
+                morph_mod._INFERENCE_ENGINE = None
+                eng_fb = morph_mod.get_aospine_inference_engine(models_dir=tmp)
+                self.assertIsInstance(eng_fb, BatchedCPUInferenceEngine)
+                self.assertFalse(getattr(eng_fb, 'is_ensemble', False))
+        finally:
+            morph_mod._INFERENCE_ENGINE = prev_engine
 
 
 if __name__ == '__main__':

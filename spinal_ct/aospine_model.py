@@ -496,6 +496,48 @@ class BatchedCPUInferenceEngine:
         return probs, latency
 
 
+class EnsembleCPUInferenceEngine:
+    """5-Fold Ensemble inference engine averaging concept probabilities across models."""
+
+    def __init__(self, models: Sequence[DualStreamAOSpineNet]) -> None:
+        model_list = list(models)
+        if not model_list:
+            raise ValueError("EnsembleCPUInferenceEngine requires at least one model.")
+        for m in model_list:
+            m.eval()
+        self.models = model_list
+        self.is_ensemble = True
+        self.num_models = len(model_list)
+        self._engines = [BatchedCPUInferenceEngine(m) for m in model_list]
+
+    def predict_batch(
+        self,
+        body_rois: Sequence[np.ndarray] | np.ndarray,
+        arch_rois: Sequence[np.ndarray] | np.ndarray,
+    ) -> tuple[list[dict[str, float]], float]:
+        """Run batched ensemble inference and return mean clipped probabilities."""
+        if len(body_rois) == 0:
+            return [], 0.0
+
+        t0 = time.perf_counter()
+        all_member_probs: list[list[dict[str, float]]] = []
+        for eng in self._engines:
+            m_probs, _ = eng.predict_batch(body_rois, arch_rois)
+            all_member_probs.append(m_probs)
+
+        n_items = len(all_member_probs[0])
+        averaged_probs: list[dict[str, float]] = []
+        for idx in range(n_items):
+            item_probs: dict[str, float] = {}
+            for key in CONCEPT_NAMES:
+                mean_val = sum(m_probs[idx][key] for m_probs in all_member_probs) / self.num_models
+                item_probs[key] = round(float(np.clip(mean_val, 0.01, 0.99)), 4)
+            averaged_probs.append(item_probs)
+
+        total_latency_sec = time.perf_counter() - t0
+        return averaged_probs, total_latency_sec
+
+
 class _ONNXExportWrapper(nn.Module):
     """Wrapper that exposes only the 5 concept logits as a clean tuple for ONNX export."""
 
