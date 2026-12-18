@@ -14,9 +14,9 @@ Evaluates and compares under synthetic stress-test scenarios:
    (spinal_ct.aospine_fusion) with reciprocal reliability weighting alpha(q_seg) and Guards.
 
 Outputs:
-- outputs/ablation_study/ablation_report.md
-- outputs/ablation_study/ablation_metrics.json
-- outputs/ablation_study/ablation_comparison.csv
+- data/output/synthetic_stress_test/ablation_report.md
+- data/output/synthetic_stress_test/ablation_metrics.json
+- data/output/synthetic_stress_test/ablation_comparison.csv
 """
 from __future__ import annotations
 
@@ -414,7 +414,7 @@ def evaluate_3_models(
 def export_ablation_reports(
     summary_metrics: dict[str, Any],
     detailed_cases: list[dict[str, Any]],
-    output_dir: str | Path = 'outputs/ablation_study',
+    output_dir: str | Path = 'data/output/synthetic_stress_test',
 ) -> Path:
     """Export Markdown, JSON, and CSV reports for ablation study."""
     out_dir = Path(output_dir)
@@ -569,7 +569,7 @@ def export_ablation_reports(
 def run_ablation_study(
     model_path: str | Path = 'models/aospine_dualstream_best.pt',
     gt_file: str | Path = 'data/raw/data ngay 27.09.2026.xlsx',
-    output_dir: str | Path = 'outputs/ablation_study',
+    output_dir: str | Path = 'data/output/synthetic_stress_test',
     seed: int = 42,
 ) -> dict[str, Any]:
     """Execute complete ablation study, print comparison table, and export reports."""
@@ -626,7 +626,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run AO Spine Synthetic Stress-Test Ablation (Simulated DL Scenarios).")
     parser.add_argument('--model', type=str, default='models/aospine_dualstream_best.pt', help="Trained model path.")
     parser.add_argument('--gt', type=str, default='data/raw/data ngay 27.09.2026.xlsx', help="Ground truth path.")
-    parser.add_argument('--output-dir', type=str, default='outputs/ablation_study', help="Output report directory.")
+    parser.add_argument('--output-dir', type=str, default='data/output/synthetic_stress_test', help="Output report directory.")
     parser.add_argument('--seed', type=int, default=42, help="Seed.")
     args = parser.parse_args()
 
