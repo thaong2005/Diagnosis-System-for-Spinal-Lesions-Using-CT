@@ -79,8 +79,16 @@ def main() -> int:
             image = load_ct(args.input, args.series_uid)
         with timed('fingerprint', 'Tính dấu vân tay CT'):
             fingerprint = ct_fingerprint(image)
+        backend_cmd = [backend]
         with timed('backend_version', 'Kiểm tra phiên bản backend'):
-            version = subprocess.run([backend, '--version'], capture_output=True, text=True, check=True).stdout.strip().splitlines()[-1]
+            ver_proc = subprocess.run([*backend_cmd, '--version'], capture_output=True, text=True)
+            if ver_proc.returncode != 0:
+                sibling_py = Path(backend).with_name('python.exe')
+                if sibling_py.is_file():
+                    backend_cmd = [str(sibling_py), '-m', 'totalsegmentator.bin.TotalSegmentator']
+                    ver_proc = subprocess.run([*backend_cmd, '--version'], capture_output=True, text=True)
+            ver_proc.check_returncode()
+            version = ver_proc.stdout.strip().splitlines()[-1]
         if version != '2.18.0':
             raise ValueError('This adapter requires TotalSegmentator 2.18.0.')
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -92,7 +100,7 @@ def main() -> int:
             raw_labels = root/'backend-labels.nii'
             with timed('baseline_prepare', 'Ghi CT tạm không nén'):
                 sitk.WriteImage(image, str(ct_path))
-            command = [backend, '-i', str(ct_path), '-o', str(raw_labels), '--ml',
+            command = [*backend_cmd, '-i', str(ct_path), '-o', str(raw_labels), '--ml',
                        # Parallel saving duplicates full volumes in Windows workers.
                        # Serial saving avoids excessive RAM use on large CT stacks.
                        '--nr_thr_saving', '1',

@@ -63,7 +63,7 @@ AOSPINE_7CLASSES = ['Normal', 'A1', 'A3', 'A4', 'B2', 'B3', 'C']
 AOSPINE_GROUPS = ['A', 'B', 'C']
 FRACTURE_CLASSES = ('A1', 'A2', 'A3', 'A4', 'B1', 'B2', 'B3', 'C')
 INTERVENTION_CLASSES = ('A2', 'A3', 'A4', 'B1', 'B2', 'B3', 'C')
-DEFAULT_RAW_CATEGORIES = ('A1', 'A3', 'A4', 'B2', 'B3', 'C', 'No fracture')
+DEFAULT_RAW_CATEGORIES = ('A0', 'A1', 'A2', 'A3', 'A4', 'B2', 'B3', 'C', 'No fracture')
 
 
 def strip_accents(text: str) -> str:

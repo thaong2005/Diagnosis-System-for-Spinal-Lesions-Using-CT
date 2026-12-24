@@ -467,7 +467,7 @@ def generate_comparison_markdown_report(
         "",
         "| Hạng mục | Số lượng | Chi tiết |",
         "|---|---:|---|",
-        f"| Tổng bệnh nhân trong 7 thư mục (`A1..C`, `No fracture`) | **{len(diag_records)}** | {cat_summary_str} |",
+        f"| Tổng bệnh nhân trong {len(DEFAULT_RAW_CATEGORIES)} thư mục (`A0..C`, `No fracture`) | **{len(diag_records)}** | {cat_summary_str} |",
         f"| Số bệnh nhân khớp đối chứng với CSV (theo DICOM `PatientID` / Tên) | **{n_eval}** | Đánh giá định lượng toàn diện trên `N = {n_eval}` ca có nhãn chuẩn |",
         f"| Số ca nằm ngoài danh sách CSV (tách riêng, không tính vào metrics CSV) | **{len(non_csv_cases)}** | {non_csv_list_str} |",
         f"| Số ca có trong CSV nhưng chưa có thư mục DICOM trong `data/raw/` | **{len(missing_csv_rows)}** | Đã liệt kê chi tiết theo STT & ID bên dưới |",
