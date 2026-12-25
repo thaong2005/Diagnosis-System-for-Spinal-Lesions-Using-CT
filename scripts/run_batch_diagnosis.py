@@ -261,6 +261,8 @@ def run_morphometry_and_classification(
     *,
     inference_engine: Any = None,
     prototype_bank: Any = None,
+    sequence_context_engine: Any = None,
+    enable_sequence_context: bool = True,
 ) -> dict[str, Any]:
     """Extract vertebral morphometry and execute Production Three-Pillar AI Fusion.
 
@@ -303,6 +305,8 @@ def run_morphometry_and_classification(
             diag_res = spine.recompute_aospine_classification(
                 inference_engine=inference_engine,
                 prototype_bank=prototype_bank,
+                sequence_context_engine=sequence_context_engine,
+                enable_sequence_context=enable_sequence_context,
             )
             if diag_res.get('ranked_vertebrae'):
                 return diag_res
@@ -365,7 +369,11 @@ def run_morphometry_and_classification(
 
     vertebrae_data.sort(key=lambda x: LEVELS.index(x['level']) if x['level'] in LEVELS else 999)
     inter = compute_intervertebral_metrics(vertebrae_data)
-    ranked = fuse_and_classify_spine(inter)
+    ranked = fuse_and_classify_spine(
+        inter,
+        sequence_context_engine=sequence_context_engine,
+        enable_sequence_context=enable_sequence_context,
+    )
     return ranked
 
 
@@ -662,9 +670,11 @@ def run_batch_diagnosis(
     auto_refine_broken_mask: bool = False,
     existing_masks_only: bool = False,
     single_best: bool = False,
+    enable_sequence_context: bool = True,
 ) -> dict[str, Any]:
     """Run batch diagnosis in Production mode or strict 5-Fold Out-Of-Fold (OOF) mode."""
     import spinal_ct.morphometry as morph_mod
+    import spinal_ct.sequence_context as seq_mod
 
     scope_levels = AOSPINE_TARGET_LEVELS if levels_scope == 't10-l5' else LEVELS
 
@@ -674,7 +684,9 @@ def run_batch_diagnosis(
     splits_data: dict[str, Any] | None = None
     oof_engines_by_fold: dict[int, Any] = {}
     oof_banks_by_fold: dict[int, Any] = {}
+    oof_seq_engines_by_fold: dict[int, Any] = {}
     prod_engine: Any = None
+    prod_seq_engine: Any = None
 
     if oof:
         sp_file = Path(splits_path)
@@ -684,9 +696,12 @@ def run_batch_diagnosis(
         # Strict singleton isolation: clear any lingering globals prior to OOF evaluation
         morph_mod._INFERENCE_ENGINE = None
         morph_mod._PROTOTYPE_BANK = None
+        seq_mod._SEQUENCE_CONTEXT_ENGINE = None
         inference_engine_mode = 'oof_single_fold'
+        sequence_context_mode = 'oof_single_fold' if enable_sequence_context else 'disabled'
     else:
         morph_mod._INFERENCE_ENGINE = None
+        seq_mod._SEQUENCE_CONTEXT_ENGINE = None
         if single_best:
             best_pt = Path(models_dir) / 'aospine_dualstream_best.pt'
             prod_engine = morph_mod.get_aospine_inference_engine(
@@ -706,6 +721,19 @@ def run_batch_diagnosis(
                 inference_engine_mode = 'single_best'
             else:
                 inference_engine_mode = 'none'
+        if enable_sequence_context:
+            prod_seq_engine = seq_mod.get_sequence_context_engine(
+                use_ensemble=True,
+                models_dir=models_dir,
+            )
+            if getattr(prod_seq_engine, 'is_ensemble', False) is True:
+                sequence_context_mode = 'ensemble_5fold'
+            elif prod_seq_engine is not None:
+                sequence_context_mode = 'single_best'
+            else:
+                sequence_context_mode = 'fallback_none'
+        else:
+            sequence_context_mode = 'disabled'
 
     raw_categories = list(categories) if categories is not None else list(DEFAULT_RAW_CATEGORIES)
     patients: list[tuple[str, Path]] = []
@@ -796,6 +824,7 @@ def run_batch_diagnosis(
             is_rare_challenge = False
             fold_engine = None
             fold_bank = None
+            fold_seq_engine = None
             if oof and splits_data is not None:
                 fold_id, in_splits, is_rare_challenge = resolve_oof_fold_for_patient(clean_slug, splits_data)
                 if not in_splits or fold_id is None:
@@ -810,6 +839,24 @@ def run_batch_diagnosis(
                     )
                 fold_engine = oof_engines_by_fold[fold_id]
                 fold_bank = oof_banks_by_fold[fold_id]
+                if enable_sequence_context:
+                    if fold_id not in oof_seq_engines_by_fold:
+                        seq_pt = Path(models_dir) / f'seq_context_fold_{fold_id}.pt'
+                        oof_seq_engines_by_fold[fold_id] = seq_mod.get_sequence_context_engine(
+                            model_path=seq_pt,
+                            use_ensemble=False,
+                            models_dir=models_dir,
+                        )
+                    fold_seq_engine = oof_seq_engines_by_fold[fold_id]
+                    if fold_seq_engine is not None:
+                        seq_trained_keys = {
+                            strip_accents(p).replace(' ', '').lower()
+                            for p in fold_seq_engine.trained_patient_ids
+                        }
+                        if clean_slug in seq_trained_keys:
+                            raise RuntimeError(
+                                f"Sequence Context Leakage Violation: '{clean_slug}' found in seq_context_fold_{fold_id}!"
+                            )
 
                 # Verify mathematically that test patient was NOT trained in this fold
                 trained_keys = {strip_accents(p).replace(' ', '').lower() for p in fold_bank.trained_patient_ids}
@@ -819,6 +866,7 @@ def run_batch_diagnosis(
                     )
             else:
                 fold_engine = prod_engine
+                fold_seq_engine = prod_seq_engine
 
             # 1. Select series matching mask geometry
             selected_series = select_best_series(p_dir, mask_path=best_mask)
@@ -900,6 +948,8 @@ def run_batch_diagnosis(
                 spine_levels=scope_levels,
                 inference_engine=fold_engine,
                 prototype_bank=fold_bank,
+                sequence_context_engine=fold_seq_engine,
+                enable_sequence_context=enable_sequence_context,
             )
             elapsed_diag = time.time() - t_diag_start
 
@@ -970,6 +1020,8 @@ def run_batch_diagnosis(
                                 spine_levels=scope_levels,
                                 inference_engine=fold_engine,
                                 prototype_bank=fold_bank,
+                                sequence_context_engine=fold_seq_engine,
+                                enable_sequence_context=enable_sequence_context,
                             )
                             best_mask = refined_mask
                             diag_res = refined_diag_res
@@ -983,8 +1035,12 @@ def run_batch_diagnosis(
                                 "giữ kết quả từ mask --fast."
                             )
 
-            if oof and (morph_mod._INFERENCE_ENGINE is not None or morph_mod._PROTOTYPE_BANK is not None):
-                raise RuntimeError("Singleton Isolation Violation: _INFERENCE_ENGINE/_PROTOTYPE_BANK populated during OOF!")
+            if oof and (
+                morph_mod._INFERENCE_ENGINE is not None
+                or morph_mod._PROTOTYPE_BANK is not None
+                or seq_mod._SEQUENCE_CONTEXT_ENGINE is not None
+            ):
+                raise RuntimeError("Singleton Isolation Violation: global engines populated during OOF!")
 
             top1 = diag_res['ranked_vertebrae'][0]
             top2_lvls = [v['level'] for v in diag_res['ranked_vertebrae'][:2]]
@@ -1224,7 +1280,10 @@ def run_batch_diagnosis(
         }
 
     singleton_isolated = bool(
-        oof and morph_mod._INFERENCE_ENGINE is None and morph_mod._PROTOTYPE_BANK is None
+        oof
+        and morph_mod._INFERENCE_ENGINE is None
+        and morph_mod._PROTOTYPE_BANK is None
+        and seq_mod._SEQUENCE_CONTEXT_ENGINE is None
     )
 
     if output_path is not None:
@@ -1241,10 +1300,21 @@ def run_batch_diagnosis(
         if isinstance(r.get('diagnosis'), dict) and r['diagnosis'].get('diagnosis_seconds') is not None
     ]
     mean_diagnosis_seconds = round(float(np.mean(diag_secs)), 4) if diag_secs else None
+    seq_ms_list = [
+        float(r['diagnosis']['ranked_vertebrae'][0]['fusion_diagnostics']['sequence_context']['latency_ms'])
+        for r in results
+        if isinstance(r.get('diagnosis'), dict)
+        and r['diagnosis'].get('ranked_vertebrae')
+        and isinstance((r['diagnosis']['ranked_vertebrae'][0].get('fusion_diagnostics') or {}).get('sequence_context'), dict)
+    ]
+    mean_sequence_context_ms = round(float(np.mean(seq_ms_list)), 3) if seq_ms_list else None
 
     summary_payload = {
         'evaluation_mode': '5fold_oof' if oof else 'production',
         'inference_engine_mode': inference_engine_mode,
+        'sequence_context_enabled': bool(enable_sequence_context),
+        'sequence_context_mode': sequence_context_mode,
+        'mean_sequence_context_ms': mean_sequence_context_ms,
         'mean_diagnosis_seconds': mean_diagnosis_seconds,
         'levels_scope': levels_scope,
         'singleton_isolated': singleton_isolated,
@@ -1317,6 +1387,8 @@ def main():
     parser.add_argument('--auto-refine-broken-mask', action='store_true', default=False, help='Re-segment broken fast masks at 1.5 mm resolution')
     parser.add_argument('--existing-masks-only', action='store_true', default=False, help='Only run diagnosis on patients that already have segmentation masks')
     parser.add_argument('--single-best', action='store_true', default=False, help='Use single best checkpoint instead of 5-fold ensemble in Production mode')
+    parser.add_argument('--enable-sequence-context', dest='enable_sequence_context', action='store_true', default=True, help='Enable Stage-4 SpineSequenceContextRefiner (default: True)')
+    parser.add_argument('--no-sequence-context', dest='enable_sequence_context', action='store_false', help='Disable Stage-4 SpineSequenceContextRefiner to reproduce GĐ3B baseline')
     parser.add_argument('--output', type=str, default=None, help='Optional output summary JSON path')
     args = parser.parse_args()
 
@@ -1334,6 +1406,7 @@ def main():
         auto_refine_broken_mask=args.auto_refine_broken_mask,
         existing_masks_only=args.existing_masks_only,
         single_best=args.single_best,
+        enable_sequence_context=args.enable_sequence_context,
     )
 
 

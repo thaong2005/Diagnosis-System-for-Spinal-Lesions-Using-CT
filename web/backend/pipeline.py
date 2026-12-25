@@ -783,6 +783,8 @@ def run_diagnosis_job(
     settings: Settings,
     inference_engine: Any = None,
     prototype_bank: Any = None,
+    sequence_context_engine: Any = None,
+    enable_sequence_context: bool = True,
     mask_path: Path | None = None,
     series_uid: str | None = None,
     case_label: str | None = None,
@@ -909,6 +911,8 @@ def run_diagnosis_job(
             patient_id=anonymized_id,
             inference_engine=inference_engine,
             prototype_bank=prototype_bank,
+            sequence_context_engine=sequence_context_engine,
+            enable_sequence_context=enable_sequence_context,
         )
 
         if seg_mode == 'fast_3mm':
@@ -942,6 +946,8 @@ def run_diagnosis_job(
                         patient_id=anonymized_id,
                         inference_engine=inference_engine,
                         prototype_bank=prototype_bank,
+                        sequence_context_engine=sequence_context_engine,
+                        enable_sequence_context=enable_sequence_context,
                     )
                     if refined_diag.get('ranked_vertebrae'):
                         effective_mask_path = refined_mask_path

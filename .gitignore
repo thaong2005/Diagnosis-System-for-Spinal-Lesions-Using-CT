@@ -33,6 +33,7 @@ docs/archive/reports/
 
 # Checkpoint fold trung gian trong huấn luyện (chỉ lưu trữ checkpoint tối ưu best trong git)
 models/aospine_dualstream_fold*
+models/seq_context_fold*.pt
 
 # Web Hybrid Demo (lưu job tạm, cấu hình bí mật và danh sách ca mẫu cục bộ)
 storage/
