@@ -2311,6 +2311,8 @@ class BodySession:
         *,
         inference_engine: Any = None,
         prototype_bank: Any = None,
+        sequence_context_engine: Any = None,
+        enable_sequence_context: bool = True,
     ) -> dict:
         """Fast (< 10 ms) real-time recomputation of AO Spine classification."""
         self._ensure_posterior_arch()
@@ -2541,11 +2543,17 @@ class BodySession:
                                         warnings.warn(f"Prototype inference failed for {s.level}: {ex_p}")
 
                 proto_results_list = [proto_results_map.get(m['level']) for m in inter_metrics] if proto_results_map else None
+                seq_engine = sequence_context_engine
+                if enable_sequence_context and seq_engine is None and not custom_engine_supplied and not custom_bank_supplied:
+                    from spinal_ct.sequence_context import get_sequence_context_engine
+                    seq_engine = get_sequence_context_engine()
                 ranked_result = fuse_and_classify_spine(
                     inter_metrics,
                     dl_concept_probs_list=dl_concept_probs_list,
                     dl_model_trained=(engine is not None),
                     prototype_results_list=proto_results_list,
+                    sequence_context_engine=seq_engine,
+                    enable_sequence_context=enable_sequence_context,
                 )
 
                 tot = len(ranked_result['ranked_vertebrae'])
@@ -2978,6 +2986,8 @@ class SpineSession:
         *,
         inference_engine: Any = None,
         prototype_bank: Any = None,
+        sequence_context_engine: Any = None,
+        enable_sequence_context: bool = True,
     ) -> dict:
         """Fast (< 10 ms) real-time recomputation for all vertebrae in session."""
         if not self.sessions:
@@ -2992,6 +3002,8 @@ class SpineSession:
             sorted_sessions,
             inference_engine=inference_engine,
             prototype_bank=prototype_bank,
+            sequence_context_engine=sequence_context_engine,
+            enable_sequence_context=enable_sequence_context,
         )
 
         self.ranked_vertebrae = []

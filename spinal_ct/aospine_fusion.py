@@ -628,6 +628,8 @@ def fuse_and_classify_spine(
     dl_concept_probs_list: list[dict[str, float]] | None = None,
     dl_model_trained: bool = True,
     prototype_results_list: list[dict[str, Any]] | None = None,
+    sequence_context_engine: Any = None,
+    enable_sequence_context: bool = True,
 ) -> dict[str, Any]:
     """Fuse physical rules, 2-step prototype bank, and DL visual features across spine.
 
@@ -641,6 +643,10 @@ def fuse_and_classify_spine(
         Whether DL concept predictions should be dynamically fused.
     prototype_results_list : list of dict, optional
         Precomputed 2-step prototype inference results matching vertebrae_metrics.
+    sequence_context_engine : Any, optional
+        Optional SpineSequenceContextRefiner inference engine for Stage-4 sequence refinement.
+    enable_sequence_context : bool
+        Feature flag enabling Stage-4 sequence context refinement when engine is provided.
 
     Returns
     -------
@@ -685,5 +691,15 @@ def fuse_and_classify_spine(
     for ev in result.get('ranked_vertebrae', []):
         lvl = str(ev.get('level', ''))
         ev['fusion_diagnostics'] = diagnostics_by_level.get(lvl, {})
+
+    if enable_sequence_context and sequence_context_engine is not None:
+        from spinal_ct.sequence_context import apply_sequence_context_refinement
+        result = apply_sequence_context_refinement(
+            result,
+            enable_sequence_context=True,
+            sequence_context_engine=sequence_context_engine,
+            autoload=False,
+            refine_classification=bool(getattr(sequence_context_engine, 'refine_classification', False)),
+        )
 
     return result
