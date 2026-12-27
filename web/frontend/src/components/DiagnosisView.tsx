@@ -27,6 +27,8 @@ import {
 interface DiagnosisViewProps {
   result: DiagnosisResult;
   files: JobFiles | null;
+  anonymizePatient: boolean;
+  localSourceName?: string;
   onResultUpdated: (updated: DiagnosisResult) => void;
   onBackToInput: () => void;
 }
@@ -129,6 +131,8 @@ function ProbabilityBar({
 export function DiagnosisView({
   result,
   files,
+  anonymizePatient,
+  localSourceName,
   onResultUpdated,
   onBackToInput,
 }: DiagnosisViewProps) {
@@ -341,7 +345,12 @@ export function DiagnosisView({
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
           <span className="rounded-md bg-white border border-slate-200 px-2.5 py-1 font-medium">
-            Ca: <strong className="text-slate-900">{result.patient_id}</strong>
+            Ca:{' '}
+            <strong className="text-slate-900">
+              {anonymizePatient
+                ? result.patient_id
+                : result.patient_name || localSourceName || result.patient_id}
+            </strong>
           </span>
           <span className="rounded-md bg-white border border-slate-200 px-2.5 py-1">
             Số lát: <strong>{formatInteger(result.slices)}</strong>

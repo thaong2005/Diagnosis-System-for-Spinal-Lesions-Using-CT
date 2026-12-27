@@ -316,6 +316,55 @@ def _find_nifti_in_dir(root: Path) -> Path | None:
     return candidates[0]
 
 
+def inspect_extracted_dir(
+    extract_dir: Path,
+    *,
+    dicom_kind: str = 'dicom_zip',
+    nifti_kind: str = 'nifti_zip',
+) -> dict[str, Any]:
+    """Inspect an extracted CT directory and return technical series metadata without patient PII."""
+    extract_dir = Path(extract_dir)
+    choices = list_ct_series(extract_dir)
+    if choices:
+        best = select_best_series(extract_dir)
+        best_uid = str(best['uid']) if best else None
+        enriched = []
+        for item in choices:
+            enriched.append({
+                'uid': str(item['uid']),
+                'slices': int(item.get('slices', 0)),
+                'axial': bool(item.get('axial', False)),
+                'geometry_error': item.get('geometry_error'),
+                'rows': int(item.get('rows', 0)),
+                'columns': int(item.get('columns', 0)),
+                'kernel': str(item.get('kernel', 'Unknown')),
+                'thickness': str(item.get('thickness', '?')),
+                'recommended': bool(best_uid and str(item['uid']) == best_uid),
+            })
+        enriched.sort(
+            key=lambda s: (
+                0 if s['recommended'] else 1,
+                0 if (s['axial'] and not s['geometry_error']) else 1,
+                -s['slices'],
+            )
+        )
+        return {
+            'kind': dicom_kind,
+            'series': enriched,
+            'recommended_uid': best_uid,
+        }
+
+    nii_candidate = _find_nifti_in_dir(extract_dir)
+    if nii_candidate is not None:
+        return {
+            'kind': nifti_kind,
+            'series': [],
+            'recommended_uid': None,
+        }
+
+    raise ValueError('Dữ liệu tải lên không chứa chuỗi DICOM CT hoặc tệp NIfTI hợp lệ.')
+
+
 def inspect_upload_series(
     input_path: Path,
     extract_dir: Path,
@@ -326,45 +375,11 @@ def inspect_upload_series(
 
     if lower_name.endswith('.zip'):
         safe_extract_zip(input_path, extract_dir)
-        choices = list_ct_series(extract_dir)
-        if choices:
-            best = select_best_series(extract_dir)
-            best_uid = str(best['uid']) if best else None
-            enriched = []
-            for item in choices:
-                enriched.append({
-                    'uid': str(item['uid']),
-                    'slices': int(item.get('slices', 0)),
-                    'axial': bool(item.get('axial', False)),
-                    'geometry_error': item.get('geometry_error'),
-                    'rows': int(item.get('rows', 0)),
-                    'columns': int(item.get('columns', 0)),
-                    'kernel': str(item.get('kernel', 'Unknown')),
-                    'thickness': str(item.get('thickness', '?')),
-                    'recommended': bool(best_uid and str(item['uid']) == best_uid),
-                })
-            enriched.sort(
-                key=lambda s: (
-                    0 if s['recommended'] else 1,
-                    0 if (s['axial'] and not s['geometry_error']) else 1,
-                    -s['slices'],
-                )
-            )
-            return {
-                'kind': 'dicom_zip',
-                'series': enriched,
-                'recommended_uid': best_uid,
-            }
-
-        nii_candidate = _find_nifti_in_dir(extract_dir)
-        if nii_candidate is not None:
-            return {
-                'kind': 'nifti_zip',
-                'series': [],
-                'recommended_uid': None,
-            }
-
-        raise ValueError('Tệp ZIP không chứa chuỗi DICOM CT hoặc tệp NIfTI hợp lệ.')
+        return inspect_extracted_dir(
+            extract_dir,
+            dicom_kind='dicom_zip',
+            nifti_kind='nifti_zip',
+        )
 
     return {
         'kind': 'nifti',
@@ -406,7 +421,7 @@ def _resolve_ct_input(
             ct_img = load_ct(nii_candidate)
             return ct_img, nii_candidate, None, int(ct_img.GetSize()[2]), 'nifti_zip'
 
-        raise ValueError('Tệp ZIP không chứa chuỗi DICOM CT hoặc tệp NIfTI hợp lệ.')
+        raise ValueError('Dữ liệu tải lên không chứa chuỗi DICOM CT hoặc tệp NIfTI hợp lệ.')
 
     if input_path.is_file() and lower_name.endswith('.zip'):
         extract_dir = safe_extract_zip(input_path, work_dir / 'extracted')
@@ -788,6 +803,7 @@ def run_diagnosis_job(
     mask_path: Path | None = None,
     series_uid: str | None = None,
     case_label: str | None = None,
+    patient_name: str | None = None,
     source_category: str = 'Web Upload',
     cleanup_input_file: bool = False,
     fast: bool | None = None,
@@ -993,6 +1009,11 @@ def run_diagnosis_job(
         diag_payload: dict[str, Any] = {
             'job_id': job_id,
             'patient_id': anonymized_id,
+            'patient_name': (
+                patient_name.strip()[:120]
+                if patient_name and patient_name.strip()
+                else None
+            ),
             'slug': job_id,
             'category': source_category,
             'series_uid': display_series,

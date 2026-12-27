@@ -5,6 +5,7 @@ import type {
   ConfirmResponse,
   DemoSample,
   DiagnosisResult,
+  FolderFileEntry,
   HealthStatus,
   InspectSeriesResponse,
   JobStatus,
@@ -14,7 +15,10 @@ import type {
 } from '../types/diagnosis';
 
 const API_KEY_STORAGE_KEY = 'spinal_ct_demo_api_key';
+const ANONYMIZE_STORAGE_KEY = 'spinal_ct_anonymize_patient';
+const JOB_SOURCE_NAMES_KEY = 'spinal_ct_job_source_names';
 export const CHUNK_SIZE_BYTES = 16 * 1024 * 1024; // 16 MB per chunk
+const FOLDER_BATCH_MAX_FILES = 40;
 
 export class ApiError extends Error {
   status: number;
@@ -53,6 +57,58 @@ export function setStoredApiKey(key: string): void {
   } else {
     window.sessionStorage.removeItem(API_KEY_STORAGE_KEY);
   }
+}
+
+export function getStoredAnonymizePreference(): boolean {
+  if (typeof window === 'undefined') return true;
+  const raw = window.sessionStorage.getItem(ANONYMIZE_STORAGE_KEY);
+  if (raw === 'false') return false;
+  return true;
+}
+
+export function setStoredAnonymizePreference(anonymize: boolean): void {
+  if (typeof window === 'undefined') return;
+  window.sessionStorage.setItem(ANONYMIZE_STORAGE_KEY, anonymize ? 'true' : 'false');
+}
+
+export function getStoredJobSourceNames(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.sessionStorage.getItem(JOB_SOURCE_NAMES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string' && v.trim()) {
+        out[k] = v.trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveJobSourceName(jobId: string, name: string): Record<string, string> {
+  const current = getStoredJobSourceNames();
+  const clean = name.trim();
+  if (!clean) return current;
+  const next = { ...current, [jobId]: clean };
+  if (typeof window !== 'undefined') {
+    window.sessionStorage.setItem(JOB_SOURCE_NAMES_KEY, JSON.stringify(next));
+  }
+  return next;
+}
+
+export function extractInputPatientName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return '';
+  const stripped = trimmed
+    .replace(/\.nii\.gz$/i, '')
+    .replace(/\.(nii|zip)$/i, '')
+    .trim();
+  return (stripped || trimmed).slice(0, 120);
 }
 
 function buildUrl(path: string): string {
@@ -172,6 +228,78 @@ export async function uploadFileChunks(
   return uploadId;
 }
 
+export async function uploadFolderFiles(
+  folderName: string,
+  files: FolderFileEntry[],
+  onProgress?: (progress: UploadProgress) => void,
+): Promise<string> {
+  if (files.length === 0) {
+    throw new Error('Thư mục không có tệp hợp lệ để tải lên.');
+  }
+  const totalSize = files.reduce((acc, entry) => acc + entry.file.size, 0);
+  const initRes = await apiJson<{ upload_id: string }>('/api/uploads/init', {
+    method: 'POST',
+    body: JSON.stringify({
+      filename: folderName || 'dicom_folder',
+      mode: 'folder',
+      total_size: Math.max(1, totalSize),
+      total_files: files.length,
+    }),
+  });
+
+  const uploadId = initRes.upload_id;
+  const batches: FolderFileEntry[][] = [];
+  let currentBatch: FolderFileEntry[] = [];
+  let currentBytes = 0;
+
+  for (const entry of files) {
+    if (
+      currentBatch.length > 0 &&
+      (currentBatch.length >= FOLDER_BATCH_MAX_FILES ||
+        currentBytes + entry.file.size > CHUNK_SIZE_BYTES)
+    ) {
+      batches.push(currentBatch);
+      currentBatch = [];
+      currentBytes = 0;
+    }
+    currentBatch.push(entry);
+    currentBytes += entry.file.size;
+  }
+  if (currentBatch.length > 0) {
+    batches.push(currentBatch);
+  }
+
+  let uploadedFiles = 0;
+  for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
+    const batch = batches[bIdx];
+    const form = new FormData();
+    for (const entry of batch) {
+      form.append('files', entry.file, entry.file.name);
+      form.append('paths', entry.relativePath);
+    }
+    const batchRes = await fetch(
+      buildUrl(`/api/uploads/${encodeURIComponent(uploadId)}/files`),
+      {
+        method: 'POST',
+        headers: buildHeaders(),
+        body: form,
+      },
+    );
+    if (!batchRes.ok) {
+      throw new ApiError(batchRes.status, await parseErrorDetail(batchRes));
+    }
+    uploadedFiles += batch.length;
+    onProgress?.({
+      chunkIndex: uploadedFiles,
+      totalChunks: files.length,
+      pct: Math.round((uploadedFiles / files.length) * 100),
+      stage: 'uploading',
+    });
+  }
+
+  return uploadId;
+}
+
 export async function inspectUploadSeries(
   uploadId: string,
 ): Promise<InspectSeriesResponse> {
@@ -185,6 +313,7 @@ export async function completeUploadSession(
   uploadId: string,
   options: {
     caseLabel?: string;
+    patientName?: string | null;
     fast: boolean;
     seriesUid?: string | null;
   },
@@ -193,6 +322,7 @@ export async function completeUploadSession(
     method: 'POST',
     body: JSON.stringify({
       case_label: options.caseLabel?.trim() || null,
+      patient_name: options.patientName?.trim() || null,
       fast: options.fast,
       series_uid: options.seriesUid || null,
     }),

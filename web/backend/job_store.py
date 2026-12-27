@@ -49,13 +49,16 @@ class JobStore:
                         created_at TEXT NOT NULL,
                         result_path TEXT,
                         error TEXT,
-                        case_label TEXT NOT NULL DEFAULT ''
+                        case_label TEXT NOT NULL DEFAULT '',
+                        patient_name TEXT NOT NULL DEFAULT ''
                     )
                     """
                 )
                 cols = {r['name'] for r in conn.execute('PRAGMA table_info(jobs)').fetchall()}
                 if 'case_label' not in cols:
                     conn.execute("ALTER TABLE jobs ADD COLUMN case_label TEXT NOT NULL DEFAULT ''")
+                if 'patient_name' not in cols:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN patient_name TEXT NOT NULL DEFAULT ''")
                 conn.commit()
             finally:
                 conn.close()
@@ -77,6 +80,7 @@ class JobStore:
             'result_path': row['result_path'],
             'error': row['error'],
             'case_label': row['case_label'] or f"Ca CT #{str(row['job_id'])[:8]}",
+            'patient_name': row['patient_name'] or None,
         }
 
     def create_job(
@@ -88,21 +92,23 @@ class JobStore:
         message: str = 'Đang xếp hàng xử lý...',
         created_at: str | None = None,
         case_label: str = '',
+        patient_name: str = '',
     ) -> dict[str, Any]:
         """Insert a new job row and return its dictionary representation."""
         status = self._validate_status(status)
         pct = max(0, min(100, int(progress_pct)))
         ts = created_at or datetime.now(timezone.utc).isoformat()
         safe_label = (case_label or '').strip()[:80]
+        safe_patient_name = (patient_name or '').strip()[:120]
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute(
                     """
-                    INSERT INTO jobs (job_id, status, progress_pct, message, created_at, result_path, error, case_label)
-                    VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)
+                    INSERT INTO jobs (job_id, status, progress_pct, message, created_at, result_path, error, case_label, patient_name)
+                    VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)
                     """,
-                    (job_id, status, pct, message, ts, safe_label),
+                    (job_id, status, pct, message, ts, safe_label, safe_patient_name),
                 )
                 conn.commit()
                 row = conn.execute(
@@ -124,6 +130,7 @@ class JobStore:
         result_path: Any = _UNSET,
         error: Any = _UNSET,
         case_label: str | None = None,
+        patient_name: str | None = None,
     ) -> dict[str, Any]:
         """Update selected fields on an existing job and return the updated row."""
         fields: list[str] = []
@@ -146,6 +153,9 @@ class JobStore:
         if case_label is not None:
             fields.append('case_label = ?')
             params.append(case_label.strip()[:80])
+        if patient_name is not None:
+            fields.append('patient_name = ?')
+            params.append(patient_name.strip()[:120])
 
         if not fields:
             existing = self.get_job(job_id)
