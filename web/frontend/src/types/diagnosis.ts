@@ -32,6 +32,7 @@ export interface JobFiles {
 export interface JobStatus {
   job_id: string;
   case_label?: string;
+  patient_name?: string | null;
   status: JobPhase;
   progress_pct: number;
   message: string;
@@ -56,10 +57,30 @@ export interface DicomSeriesInfo {
 
 export interface InspectSeriesResponse {
   upload_id: string;
-  kind: 'dicom_zip' | 'nifti_zip' | 'nifti';
+  kind: 'dicom_zip' | 'nifti_zip' | 'dicom_folder' | 'nifti_folder' | 'nifti';
   series: DicomSeriesInfo[];
   recommended_uid: string | null;
 }
+
+export interface FolderFileEntry {
+  file: File;
+  relativePath: string;
+}
+
+export type SelectedUploadInput =
+  | {
+      kind: 'file';
+      file: File;
+      rawName: string;
+      totalSize: number;
+    }
+  | {
+      kind: 'folder';
+      folderName: string;
+      rawName: string;
+      files: FolderFileEntry[];
+      totalSize: number;
+    };
 
 export interface LocalizedVertebraInfo {
   level: string;
@@ -171,6 +192,7 @@ export interface PatientSummary {
 export interface DiagnosisResult {
   job_id: string;
   patient_id: string;
+  patient_name?: string | null;
   slug: string;
   category: string;
   series_uid: string;

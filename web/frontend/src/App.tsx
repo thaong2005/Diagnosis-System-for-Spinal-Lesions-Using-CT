@@ -3,16 +3,22 @@ import {
   ApiError,
   cancelJob,
   completeUploadSession,
+  extractInputPatientName,
   fetchHealth,
   fetchJobResult,
   fetchJobStatus,
   fetchJobs,
   fetchSamples,
+  getStoredAnonymizePreference,
   getStoredApiKey,
+  getStoredJobSourceNames,
   inspectUploadSeries,
   runSample,
+  saveJobSourceName,
+  setStoredAnonymizePreference,
   setStoredApiKey,
   uploadFileChunks,
+  uploadFolderFiles,
   type UploadProgress,
 } from './api/client';
 import { DiagnosisView } from './components/DiagnosisView';
@@ -23,6 +29,7 @@ import type {
   DiagnosisResult,
   HealthStatus,
   JobStatus,
+  SelectedUploadInput,
 } from './types/diagnosis';
 
 const INITIAL_HEALTH: HealthStatus = {
@@ -38,6 +45,12 @@ export function App() {
   const [health, setHealth] = useState<HealthStatus>(INITIAL_HEALTH);
   const [apiKey, setApiKey] = useState<string>(() => getStoredApiKey());
   const [needsApiKey, setNeedsApiKey] = useState(false);
+  const [anonymizePatient, setAnonymizePatient] = useState<boolean>(() =>
+    getStoredAnonymizePreference(),
+  );
+  const [jobSourceNames, setJobSourceNames] = useState<Record<string, string>>(() =>
+    getStoredJobSourceNames(),
+  );
 
   const [samples, setSamples] = useState<DemoSample[]>([]);
   const [samplesLoading, setSamplesLoading] = useState(false);
@@ -204,8 +217,13 @@ export function App() {
     void loadHealthAndSamples();
   };
 
-  const handleUploadFile = async (
-    file: File,
+  const handleToggleAnonymize = (next: boolean) => {
+    setStoredAnonymizePreference(next);
+    setAnonymizePatient(next);
+  };
+
+  const handleUploadInput = async (
+    input: SelectedUploadInput,
     opts: { caseLabel: string; fast: boolean; alwaysChooseSeries: boolean },
   ) => {
     setActionError(null);
@@ -214,11 +232,23 @@ export function App() {
     setPendingSeries(null);
     setIsUploading(true);
     setUploadProgress({ chunkIndex: 0, totalChunks: 1, pct: 0, stage: 'uploading' });
+    const extractedName = extractInputPatientName(input.rawName);
     try {
-      const uploadId = await uploadFileChunks(file, (p) => setUploadProgress(p));
-      let selectedSeriesUid: string | null = null;
+      let uploadId: string;
+      let shouldInspectSeries = false;
 
-      if (file.name.toLowerCase().endsWith('.zip')) {
+      if (input.kind === 'folder') {
+        uploadId = await uploadFolderFiles(input.folderName, input.files, (p) =>
+          setUploadProgress(p),
+        );
+        shouldInspectSeries = true;
+      } else {
+        uploadId = await uploadFileChunks(input.file, (p) => setUploadProgress(p));
+        shouldInspectSeries = input.file.name.toLowerCase().endsWith('.zip');
+      }
+
+      let selectedSeriesUid: string | null = null;
+      if (shouldInspectSeries) {
         setUploadProgress({ chunkIndex: 1, totalChunks: 1, pct: 100, stage: 'inspecting' });
         const inspect = await inspectUploadSeries(uploadId);
         const validAxial = inspect.series.filter((s) => s.axial && !s.geometry_error);
@@ -229,6 +259,7 @@ export function App() {
           setPendingSeries({
             uploadId,
             caseLabel: opts.caseLabel,
+            extractedName,
             fast: opts.fast,
             inspect,
           });
@@ -240,9 +271,13 @@ export function App() {
 
       const job = await completeUploadSession(uploadId, {
         caseLabel: opts.caseLabel,
+        patientName: anonymizePatient ? null : extractedName,
         fast: opts.fast,
         seriesUid: selectedSeriesUid,
       });
+      if (extractedName) {
+        setJobSourceNames(saveJobSourceName(job.job_id, extractedName));
+      }
       setActiveJob(job);
       setUploadProgress(null);
       void loadJobsHistory();
@@ -264,9 +299,13 @@ export function App() {
     try {
       const job = await completeUploadSession(pendingSeries.uploadId, {
         caseLabel: pendingSeries.caseLabel,
+        patientName: anonymizePatient ? null : pendingSeries.extractedName,
         fast: pendingSeries.fast,
         seriesUid,
       });
+      if (pendingSeries.extractedName) {
+        setJobSourceNames(saveJobSourceName(job.job_id, pendingSeries.extractedName));
+      }
       setPendingSeries(null);
       setActiveJob(job);
       void loadJobsHistory();
@@ -342,6 +381,8 @@ export function App() {
         health={health}
         apiKey={apiKey}
         needsApiKey={needsApiKey}
+        anonymizePatient={anonymizePatient}
+        onToggleAnonymize={handleToggleAnonymize}
         onSaveApiKey={handleSaveApiKey}
         onRefreshHealth={() => void loadHealthAndSamples()}
       />
@@ -351,6 +392,8 @@ export function App() {
           <DiagnosisView
             result={result}
             files={activeJob?.files || null}
+            anonymizePatient={anonymizePatient}
+            localSourceName={jobSourceNames[result.job_id]}
             onResultUpdated={setResult}
             onBackToInput={handleBackToInput}
           />
@@ -368,7 +411,10 @@ export function App() {
             cancellingJobId={cancellingJobId}
             uploadProgress={uploadProgress}
             actionError={actionError}
-            onUploadFile={(f, o) => void handleUploadFile(f, o)}
+            anonymizePatient={anonymizePatient}
+            jobSourceNames={jobSourceNames}
+            onToggleAnonymize={handleToggleAnonymize}
+            onUploadInput={(inp, o) => void handleUploadInput(inp, o)}
             onConfirmSeries={(uid) => void handleConfirmSeries(uid)}
             onCancelPendingSeries={() => setPendingSeries(null)}
             onRunSample={(id) => void handleRunSample(id)}

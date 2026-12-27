@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { CHUNK_SIZE_BYTES, type UploadProgress } from '../api/client';
+import { CHUNK_SIZE_BYTES, extractInputPatientName, type UploadProgress } from '../api/client';
 import type {
   DemoSample,
+  FolderFileEntry,
   InspectSeriesResponse,
   JobPhase,
   JobStatus,
+  SelectedUploadInput,
 } from '../types/diagnosis';
 import {
   formatDecimal,
@@ -18,6 +20,7 @@ import {
 export interface PendingSeriesSelection {
   uploadId: string;
   caseLabel: string;
+  extractedName: string;
   fast: boolean;
   inspect: InspectSeriesResponse;
 }
@@ -35,8 +38,11 @@ interface InputStageProps {
   cancellingJobId: string | null;
   uploadProgress: UploadProgress | null;
   actionError: string | null;
-  onUploadFile: (
-    file: File,
+  anonymizePatient: boolean;
+  jobSourceNames: Record<string, string>;
+  onToggleAnonymize: (next: boolean) => void;
+  onUploadInput: (
+    input: SelectedUploadInput,
     opts: { caseLabel: string; fast: boolean; alwaysChooseSeries: boolean },
   ) => void;
   onConfirmSeries: (seriesUid: string | null) => void;
@@ -85,9 +91,59 @@ function formatElapsedMmSs(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+const OS_JUNK_BASENAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
+
+function isIgnoredRelativePath(relPath: string): boolean {
+  const parts = relPath.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (parts.length === 0) return true;
+  const base = parts[parts.length - 1];
+  return (
+    parts.includes('__MACOSX') ||
+    base.startsWith('._') ||
+    OS_JUNK_BASENAMES.has(base.toLowerCase())
+  );
+}
+
+interface MinimalFileEntry {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  file?: (cb: (f: File) => void, err?: (e: unknown) => void) => void;
+  createReader?: () => {
+    readEntries: (cb: (entries: MinimalFileEntry[]) => void, err?: (e: unknown) => void) => void;
+  };
+}
+
+async function readEntryFiles(entry: MinimalFileEntry, prefix = ''): Promise<FolderFileEntry[]> {
+  if (entry.isFile && entry.file) {
+    const file = await new Promise<File>((resolve, reject) => {
+      entry.file!(resolve, reject);
+    });
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (isIgnoredRelativePath(rel)) return [];
+    return [{ file, relativePath: rel }];
+  }
+  if (entry.isDirectory && entry.createReader) {
+    const reader = entry.createReader();
+    const allEntries: MinimalFileEntry[] = [];
+    // readEntries may return chunks of <= 100 entries per call
+    while (true) {
+      const batch = await new Promise<MinimalFileEntry[]>((resolve, reject) => {
+        reader.readEntries(resolve, reject);
+      });
+      if (batch.length === 0) break;
+      allEntries.push(...batch);
+    }
+    const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const nested = await Promise.all(allEntries.map((child) => readEntryFiles(child, nextPrefix)));
+    return nested.flat();
+  }
+  return [];
+}
+
 function getSampleTagBadgeClass(tag: string): string {
   const u = tag.trim().toUpperCase();
-  if (u === 'C' || u === 'A4' || u === 'B2' || u === 'B3') {
+  if (u === 'C' || u === 'B3' || u === 'B2' || u === 'A4') {
     return 'bg-rose-100 border-rose-200 text-rose-800 font-bold';
   }
   if (u === 'A3' || u === 'A2' || u === 'B1') {
@@ -96,10 +152,30 @@ function getSampleTagBadgeClass(tag: string): string {
   if (u === 'A1') {
     return 'bg-amber-100 border-amber-200 text-amber-900 font-bold';
   }
+  if (u === 'A0') {
+    return 'bg-sky-100 border-sky-200 text-sky-800 font-bold';
+  }
   if (u === 'NORMAL' || u.includes('LÀNH')) {
     return 'bg-emerald-100 border-emerald-200 text-emerald-800 font-bold';
   }
   return 'bg-white border-slate-200 text-slate-600 font-medium';
+}
+
+const AOSPINE_CLASS_ORDER = new Set(['A0', 'A1', 'A2', 'A3', 'A4', 'B1', 'B2', 'B3', 'C', 'NORMAL']);
+
+function splitSampleTags(tags: string[]): { classTag: string; regionTag: string | null } {
+  let classTag = '';
+  let regionTag: string | null = null;
+  for (const t of tags) {
+    const clean = t.trim();
+    const upper = clean.toUpperCase();
+    if (!classTag && AOSPINE_CLASS_ORDER.has(upper)) {
+      classTag = clean;
+    } else if (!clean.toLowerCase().includes('pre-seg') && !regionTag) {
+      regionTag = clean;
+    }
+  }
+  return { classTag: classTag || tags[0] || 'CT', regionTag };
 }
 
 function formatTimestamp(iso: string): string {
@@ -128,7 +204,10 @@ export function InputStage({
   cancellingJobId,
   uploadProgress,
   actionError,
-  onUploadFile,
+  anonymizePatient,
+  jobSourceNames,
+  onToggleAnonymize,
+  onUploadInput,
   onConfirmSeries,
   onCancelPendingSeries,
   onRunSample,
@@ -140,7 +219,8 @@ export function InputStage({
   onResetError,
 }: InputStageProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const [selectedInput, setSelectedInput] = useState<SelectedUploadInput | null>(null);
   const [caseLabel, setCaseLabel] = useState('');
   const [fastMode, setFastMode] = useState(true);
   const [alwaysChooseSeries, setAlwaysChooseSeries] = useState(false);
@@ -197,29 +277,119 @@ export function InputStage({
     onResetError();
     if (!file) return;
     if (!isValidCtFilename(file.name)) {
-      setSelectedFile(null);
+      setSelectedInput(null);
       setFileError('Định dạng không hợp lệ. Vui lòng chọn tệp .zip (DICOM), .nii.gz hoặc .nii.');
       return;
     }
-    setSelectedFile(file);
+    setSelectedInput({
+      kind: 'file',
+      file,
+      rawName: file.name,
+      totalSize: file.size,
+    });
   };
 
-  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+  const handleChooseFolderFiles = (fileList: FileList | null) => {
+    setFileError(null);
+    onResetError();
+    if (!fileList || fileList.length === 0) return;
+
+    const entries: FolderFileEntry[] = [];
+    let detectedFolderName = '';
+    for (let i = 0; i < fileList.length; i += 1) {
+      const f = fileList[i];
+      const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+      if (isIgnoredRelativePath(rel)) continue;
+      if (!detectedFolderName && rel.includes('/')) {
+        detectedFolderName = rel.split('/')[0];
+      }
+      entries.push({ file: f, relativePath: rel });
+    }
+
+    if (entries.length === 0) {
+      setSelectedInput(null);
+      setFileError('Thư mục đã chọn không chứa tệp dữ liệu hợp lệ.');
+      return;
+    }
+
+    const totalSize = entries.reduce((sum, item) => sum + item.file.size, 0);
+    setSelectedInput({
+      kind: 'folder',
+      folderName: detectedFolderName || 'dicom_folder',
+      rawName: detectedFolderName || 'dicom_folder',
+      files: entries,
+      totalSize,
+    });
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragOver(false);
+    setFileError(null);
+    onResetError();
+
+    const items = e.dataTransfer.items;
+    if (items && items.length > 0) {
+      const entries: MinimalFileEntry[] = [];
+      for (let i = 0; i < items.length; i += 1) {
+        const webkitGetter = (
+          items[i] as DataTransferItem & { webkitGetAsEntry?: () => MinimalFileEntry | null }
+        ).webkitGetAsEntry;
+        const entry = webkitGetter ? webkitGetter.call(items[i]) : null;
+        if (entry) entries.push(entry);
+      }
+
+      const hasDir = entries.some((entry) => entry.isDirectory);
+      if (hasDir || entries.length > 1) {
+        try {
+          const nested = await Promise.all(entries.map((entry) => readEntryFiles(entry)));
+          const flat = nested.flat();
+          if (flat.length === 0) {
+            setSelectedInput(null);
+            setFileError('Thư mục kéo thả không chứa tệp dữ liệu hợp lệ.');
+            return;
+          }
+          const dirEntry = entries.find((entry) => entry.isDirectory);
+          const folderName = dirEntry?.name || 'dicom_folder';
+          const totalSize = flat.reduce((sum, item) => sum + item.file.size, 0);
+          setSelectedInput({
+            kind: 'folder',
+            folderName,
+            rawName: folderName,
+            files: flat,
+            totalSize,
+          });
+          return;
+        } catch {
+          setFileError('Không đọc được thư mục vừa kéo thả. Vui lòng dùng nút Chọn thư mục.');
+          return;
+        }
+      }
+    }
+
     const file = e.dataTransfer.files?.[0] || null;
     handleChooseFile(file);
   };
 
   const handleStartUpload = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedFile || isBusy) return;
-    onUploadFile(selectedFile, {
+    if (!selectedInput || isBusy) return;
+    onUploadInput(selectedInput, {
       caseLabel,
       fast: fastMode,
       alwaysChooseSeries,
     });
   };
+
+  const getDisplayJobName = (job: JobStatus): string => {
+    const fallback = job.case_label || `Ca CT #${job.job_id.slice(0, 8)}`;
+    if (anonymizePatient) return fallback;
+    return job.patient_name || jobSourceNames[job.job_id] || fallback;
+  };
+
+  const extractedInputName = selectedInput
+    ? extractInputPatientName(selectedInput.rawName)
+    : '';
 
   const activePhaseIdx = activeJob
     ? JOB_PHASES.findIndex((p) => p.key === activeJob.status)
@@ -263,7 +433,7 @@ export function InputStage({
                     ? 'Đang giải nén và kiểm tra danh sách Series CT...'
                     : `Đang tải lên dữ liệu CT (${uploadProgress.pct}%)...`
                   : activeJob
-                  ? `${activeJob.case_label || `Ca CT #${activeJob.job_id.slice(0, 8)}`} · ${formatProgressMessage(activeJob.message)}`
+                  ? `${getDisplayJobName(activeJob)} · ${formatProgressMessage(activeJob.message)}`
                   : ''}
               </p>
             </div>
@@ -505,10 +675,10 @@ export function InputStage({
                   Tải ảnh CT mới
                 </span>
                 <h2 className="mt-1 text-base font-semibold text-slate-900">
-                  Tải lên Ca chụp CT (.zip / .nii.gz)
+                  Tải lên Ca chụp CT (Thư mục / .zip / .nii.gz)
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Hỗ trợ tệp <code>.zip</code> (thư mục DICOM) hoặc <code>.nii.gz</code> / <code>.nii</code> dung lượng lớn.
+                  Hỗ trợ chọn trực tiếp thư mục DICOM, tệp <code>.zip</code> hoặc <code>.nii.gz</code> / <code>.nii</code>.
                 </p>
               </div>
 
@@ -518,12 +688,11 @@ export function InputStage({
                   setDragOver(true);
                 }}
                 onDragLeave={() => setDragOver(false)}
-                onDrop={handleDrop}
-                onClick={() => !isBusy && fileInputRef.current?.click()}
-                className={`rounded-xl border-2 border-dashed p-6 text-center transition cursor-pointer ${
+                onDrop={(e) => void handleDrop(e)}
+                className={`rounded-xl border-2 border-dashed p-5 text-center transition ${
                   dragOver
                     ? 'border-cyan-500 bg-cyan-50/70'
-                    : selectedFile
+                    : selectedInput
                     ? 'border-emerald-400 bg-emerald-50/40'
                     : 'border-slate-300 bg-slate-50 hover:border-cyan-400 hover:bg-slate-100/70'
                 } ${isBusy ? 'opacity-60 pointer-events-none' : ''}`}
@@ -533,46 +702,126 @@ export function InputStage({
                   type="file"
                   accept=".zip,.nii,.nii.gz,.gz"
                   className="hidden"
-                  onChange={(e) => handleChooseFile(e.target.files?.[0] || null)}
+                  onChange={(e) => {
+                    handleChooseFile(e.target.files?.[0] || null);
+                    e.target.value = '';
+                  }}
                 />
-                {selectedFile ? (
-                  <div className="space-y-1">
+                <input
+                  ref={folderInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                  onChange={(e) => {
+                    handleChooseFolderFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+                {selectedInput ? (
+                  <div className="space-y-2">
                     <div className="text-sm font-semibold text-emerald-800">
-                      Tệp CT đã chọn ({getFileExtensionLabel(selectedFile.name)}) ·{' '}
-                      {formatFileSize(selectedFile.size)}
+                      {selectedInput.kind === 'folder'
+                        ? anonymizePatient
+                          ? `Thư mục CT đã chọn · ${formatInteger(selectedInput.files.length)} tệp · ${formatFileSize(selectedInput.totalSize)}`
+                          : `Thư mục: ${selectedInput.folderName} · ${formatInteger(selectedInput.files.length)} tệp · ${formatFileSize(selectedInput.totalSize)}`
+                        : anonymizePatient
+                        ? `Tệp CT đã chọn (${getFileExtensionLabel(selectedInput.file.name)}) · ${formatFileSize(selectedInput.totalSize)}`
+                        : `Tệp: ${selectedInput.file.name} · ${formatFileSize(selectedInput.totalSize)}`}
                     </div>
                     <div className="text-xs text-slate-600">
-                      {Math.max(1, Math.ceil(selectedFile.size / CHUNK_SIZE_BYTES))} gói truyền tải · Tên tệp gốc đã được ẩn danh
+                      {selectedInput.kind === 'folder'
+                        ? anonymizePatient
+                          ? 'Tên thư mục gốc đang được ẩn danh'
+                          : 'Đang hiển thị tên thư mục bệnh nhân'
+                        : `${Math.max(1, Math.ceil(selectedInput.totalSize / CHUNK_SIZE_BYTES))} gói truyền tải · ${
+                            anonymizePatient ? 'Tên tệp gốc đang được ẩn danh' : 'Đang hiển thị tên tệp gốc'
+                          }`}
                     </div>
-                    <div className="text-[11px] text-cyan-700 font-medium pt-1">
-                      Nhấn để đổi tệp khác
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="rounded-md border border-slate-300 bg-white hover:bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 cursor-pointer"
+                      >
+                        Đổi tệp
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => folderInputRef.current?.click()}
+                        className="rounded-md border border-slate-300 bg-white hover:bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 cursor-pointer"
+                      >
+                        Đổi thư mục
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedInput(null)}
+                        className="rounded-md px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50 cursor-pointer"
+                      >
+                        Xóa
+                      </button>
                     </div>
                   </div>
                 ) : (
-                  <div className="space-y-1.5">
-                    <div className="text-sm font-medium text-slate-700">
-                      Kéo thả tệp CT vào đây hoặc bấm để chọn
+                  <div className="space-y-3">
+                    <div className="space-y-1">
+                      <div className="text-sm font-medium text-slate-700">
+                        Kéo thả tệp CT hoặc thư mục DICOM vào đây
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Chấp nhận thư mục DICOM, <code>.zip</code>, <code>.nii.gz</code>, <code>.nii</code>
+                      </div>
                     </div>
-                    <div className="text-xs text-slate-500">
-                      Chấp nhận <code>.zip</code> (DICOM), <code>.nii.gz</code>, <code>.nii</code>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-xs transition cursor-pointer"
+                      >
+                        Chọn tệp
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => folderInputRef.current?.click()}
+                        className="rounded-lg border border-cyan-300 bg-cyan-50 hover:bg-cyan-100 px-3 py-1.5 text-xs font-semibold text-cyan-800 shadow-xs transition cursor-pointer"
+                      >
+                        Chọn thư mục
+                      </button>
                     </div>
                   </div>
                 )}
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Nhãn ca ẩn danh (tùy chọn)
+              <div className="space-y-2">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Nhãn ca (tùy chọn)
+                  </label>
+                  <input
+                    type="text"
+                    value={caseLabel}
+                    onChange={(e) => setCaseLabel(e.target.value)}
+                    disabled={isBusy}
+                    maxLength={80}
+                    placeholder={
+                      !anonymizePatient && extractedInputName
+                        ? `Để trống sẽ dùng tên đầu vào: ${extractedInputName}`
+                        : 'Ví dụ: Case-Demo-01 (không nhập họ tên thật)'
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-cyan-500 focus:outline-none disabled:bg-slate-100"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={anonymizePatient}
+                    disabled={isBusy}
+                    onChange={(e) => onToggleAnonymize(e.target.checked)}
+                    className="rounded border-slate-300 text-cyan-700 focus:ring-cyan-500"
+                  />
+                  <span>Ẩn danh bệnh nhân (ẩn tên thư mục / tệp .zip đầu vào)</span>
                 </label>
-                <input
-                  type="text"
-                  value={caseLabel}
-                  onChange={(e) => setCaseLabel(e.target.value)}
-                  disabled={isBusy}
-                  maxLength={80}
-                  placeholder="Ví dụ: Case-Demo-01 (không nhập họ tên thật)"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-cyan-500 focus:outline-none disabled:bg-slate-100"
-                />
               </div>
 
               <div>
@@ -617,12 +866,12 @@ export function InputStage({
                   onChange={(e) => setAlwaysChooseSeries(e.target.checked)}
                   className="rounded border-slate-300 text-cyan-700 focus:ring-cyan-500"
                 />
-                <span>Luôn hỏi chọn Series trước khi phân đoạn (tệp .zip DICOM)</span>
+                <span>Luôn hỏi chọn Series trước khi phân đoạn (.zip / thư mục DICOM)</span>
               </label>
 
               <button
                 type="submit"
-                disabled={!selectedFile || isBusy}
+                disabled={!selectedInput || isBusy}
                 className="w-full rounded-lg bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 px-4 py-2.5 text-sm font-semibold text-white transition cursor-pointer disabled:cursor-not-allowed"
               >
                 {isBusy ? 'Đang xử lý...' : 'Tải lên & Chạy Chẩn đoán AI'}
@@ -630,25 +879,22 @@ export function InputStage({
             </form>
           </section>
 
-          {/* Right: Instant Demo Samples */}
+          {/* Right: Compact AO Spine Sample List (3A) */}
           <section className="lg:col-span-7 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center justify-between gap-3 mb-4">
+            <div className="flex items-center justify-between gap-3 mb-3">
               <div>
-                <span className="inline-block rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 uppercase tracking-wide">
-                  Demo tức thì
-                </span>
-                <h2 className="mt-1 text-base font-semibold text-slate-900">
-                  Chọn nhanh Ca mẫu Ẩn danh
+                <h2 className="text-base font-semibold text-slate-900">
+                  Ca mẫu theo phân loại AO Spine
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Chạy trên dữ liệu đốt sống đã định vị sẵn — suy luận 3 Trụ cột AI trong vài giây.
+                  Bấm trực tiếp vào một dòng để chạy chẩn đoán nhanh trên dữ liệu đã định vị sẵn.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={onReloadSamples}
                 disabled={samplesLoading || isBusy}
-                className="rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-700 transition cursor-pointer disabled:opacity-50"
+                className="rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-700 transition cursor-pointer disabled:opacity-50 shrink-0"
               >
                 Làm mới
               </button>
@@ -667,56 +913,56 @@ export function InputStage({
                 Chưa có ca mẫu nào được cấu hình trên máy chủ.
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                {samples.map((sample) => (
-                  <div
-                    key={sample.sample_id}
-                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3 hover:border-cyan-300 hover:bg-white transition"
-                  >
-                    <div className="space-y-1.5">
-                      <div className="flex items-start justify-between gap-2">
-                        <h3 className="text-sm font-semibold text-slate-900 leading-snug">
-                          {sample.title}
-                        </h3>
-                        <span
-                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                            sample.available
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-slate-200 text-slate-600'
-                          }`}
-                        >
-                          {sample.available ? 'Sẵn sàng' : 'Thiếu tệp'}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-600 leading-relaxed line-clamp-2">
-                        {sample.description}
-                      </p>
-                      <div className="flex flex-wrap gap-1.5 pt-1">
-                        {sample.tags
-                          .filter((t) => !t.toLowerCase().includes('pre-seg'))
-                          .map((tag) => (
-                            <span
-                              key={tag}
-                              className={`rounded border px-2 py-0.5 text-[11px] ${getSampleTagBadgeClass(
-                                tag,
-                              )}`}
-                            >
-                              {tag}
-                            </span>
-                          ))}
-                      </div>
-                    </div>
-
+              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 overflow-hidden bg-white">
+                {samples.map((sample) => {
+                  const { classTag, regionTag } = splitSampleTags(sample.tags);
+                  const runnable = sample.available && !isBusy;
+                  return (
                     <button
+                      key={sample.sample_id}
                       type="button"
-                      disabled={!sample.available || isBusy}
+                      disabled={!runnable}
                       onClick={() => onRunSample(sample.sample_id)}
-                      className="w-full rounded-lg bg-cyan-700 hover:bg-cyan-600 disabled:bg-slate-300 px-3 py-2 text-xs font-semibold text-white transition cursor-pointer disabled:cursor-not-allowed"
+                      className={`group w-full flex items-center gap-3 px-3.5 py-2.5 text-left transition ${
+                        sample.available
+                          ? 'hover:bg-cyan-50/60 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed'
+                          : 'bg-slate-50/70 opacity-60 cursor-not-allowed'
+                      }`}
                     >
-                      Chạy chẩn đoán ngay
+                      <span
+                        className={`w-14 shrink-0 rounded-md border px-1.5 py-1 text-center text-xs ${getSampleTagBadgeClass(
+                          classTag,
+                        )}`}
+                      >
+                        {classTag}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-semibold text-slate-900 truncate">
+                            {sample.title}
+                          </span>
+                          {regionTag && (
+                            <span className="shrink-0 text-[11px] font-medium text-slate-400">
+                              {regionTag}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 truncate mt-0.5">
+                          {sample.description}
+                        </p>
+                      </div>
+                      <span
+                        className={`shrink-0 text-xs font-semibold ${
+                          sample.available
+                            ? 'text-cyan-700 group-hover:text-cyan-900'
+                            : 'text-slate-400 font-normal'
+                        }`}
+                      >
+                        {sample.available ? 'Chạy →' : 'Chưa có dữ liệu'}
+                      </span>
                     </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
@@ -731,7 +977,9 @@ export function InputStage({
               Lịch sử Phiên Chẩn đoán Gần đây
             </h2>
             <p className="text-xs text-slate-500">
-              Chỉ hiển thị nhãn ca ẩn danh (không lưu hay hiển thị tên tệp gốc của người bệnh).
+              {anonymizePatient
+                ? 'Chỉ hiển thị nhãn ca ẩn danh (tên tệp/thư mục gốc đang được ẩn).'
+                : 'Đang hiển thị tên bệnh nhân từ tên thư mục / tệp đầu vào khi có.'}
             </p>
           </div>
           <button
@@ -753,7 +1001,9 @@ export function InputStage({
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                 <tr>
-                  <th className="py-2 px-3">Nhãn ca ẩn danh</th>
+                  <th className="py-2 px-3">
+                    {anonymizePatient ? 'Nhãn ca ẩn danh' : 'Tên bệnh nhân / Nhãn ca'}
+                  </th>
                   <th className="py-2 px-3">Mã phiên</th>
                   <th className="py-2 px-3">Thời điểm</th>
                   <th className="py-2 px-3">Trạng thái</th>
@@ -771,7 +1021,7 @@ export function InputStage({
                   return (
                     <tr key={job.job_id} className="hover:bg-slate-50">
                       <td className="py-2 px-3 font-semibold text-slate-900">
-                        {job.case_label || `Ca CT #${job.job_id.slice(0, 8)}`}
+                        {getDisplayJobName(job)}
                       </td>
                       <td className="py-2 px-3 font-mono text-slate-500">
                         {job.job_id.slice(0, 8)}

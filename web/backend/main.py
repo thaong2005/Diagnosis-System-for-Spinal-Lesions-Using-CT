@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import re
 import shutil
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -41,6 +41,7 @@ from web.backend.pipeline import (
     JobProcessRegistry,
     confirm_job_diagnosis,
     ensure_localization_scores,
+    inspect_extracted_dir,
     inspect_upload_series,
     list_demo_samples,
     read_mpr_metadata,
@@ -59,8 +60,10 @@ _CHUNK_COPY_SIZE = 4 * 1024 * 1024
 
 class UploadInitRequest(BaseModel):
     filename: str = Field(..., min_length=1, max_length=255)
+    mode: Literal['file', 'folder'] = 'file'
     total_size: int | None = Field(default=None, ge=1)
     total_chunks: int | None = Field(default=None, ge=1, le=10000)
+    total_files: int | None = Field(default=None, ge=1, le=20000)
 
 
 class UploadInspectRequest(BaseModel):
@@ -69,6 +72,7 @@ class UploadInspectRequest(BaseModel):
 
 class UploadCompleteRequest(BaseModel):
     case_label: str | None = Field(default=None, max_length=80)
+    patient_name: str | None = Field(default=None, max_length=120)
     sha256: str | None = Field(default=None, max_length=128)
     fast: bool | None = None
     series_uid: str | None = Field(default=None, max_length=160)
@@ -134,6 +138,37 @@ def _validate_upload_filename(filename: str) -> str:
     return raw
 
 
+def _validate_folder_name(name: str) -> str:
+    raw = str(name or '').strip()
+    if (
+        not raw
+        or '\x00' in raw
+        or '/' in raw
+        or '\\' in raw
+        or '..' in raw
+        or ':' in raw
+    ):
+        raise HTTPException(status_code=400, detail='Invalid folder name.')
+    return raw[:255]
+
+
+_OS_JUNK_NAMES = frozenset({'.ds_store', 'thumbs.db', 'desktop.ini'})
+
+
+def _validate_relative_upload_path(rel_path: str) -> Path | None:
+    raw = str(rel_path or '').strip().replace('\\', '/')
+    while raw.startswith('./'):
+        raw = raw[2:]
+    if not raw or '\x00' in raw or raw.startswith('/') or re.match(r'^[A-Za-z]:', raw):
+        raise HTTPException(status_code=400, detail='Unsafe relative upload path.')
+    parts = raw.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        raise HTTPException(status_code=400, detail='Unsafe relative upload path.')
+    if '__MACOSX' in parts or parts[-1].startswith('._') or parts[-1].lower() in _OS_JUNK_NAMES:
+        return None
+    return Path(*parts)
+
+
 def _resolve_upload_session(storage_dir: Path, upload_id: str) -> tuple[Path, dict[str, Any]]:
     _validate_safe_id(upload_id, 'upload_id')
     uploads_root = (storage_dir / '_uploads').resolve()
@@ -173,6 +208,7 @@ def _public_job_view(
     return {
         'job_id': job_id,
         'case_label': case_label,
+        'patient_name': job.get('patient_name') or None,
         'status': job['status'],
         'progress_pct': job['progress_pct'],
         'message': job['message'],
@@ -343,15 +379,22 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     def init_upload(body: UploadInitRequest, request: Request) -> dict[str, Any]:
         st = _get_settings(request)
         _cleanup_expired(_get_store(request), st)
-        safe_name = _validate_upload_filename(body.filename)
+        if body.mode == 'folder':
+            safe_name = _validate_folder_name(body.filename)
+        else:
+            safe_name = _validate_upload_filename(body.filename)
         upload_id = uuid4().hex
         upload_dir = st.storage_dir / '_uploads' / upload_id
         upload_dir.mkdir(parents=True, exist_ok=True)
+        if body.mode == 'folder':
+            (upload_dir / 'extracted').mkdir(parents=True, exist_ok=True)
         meta = {
             'upload_id': upload_id,
             'filename': safe_name,
+            'mode': body.mode,
             'total_size': body.total_size,
             'total_chunks': body.total_chunks,
+            'total_files': body.total_files,
             'created_at': datetime.now(timezone.utc).isoformat(),
         }
         (upload_dir / 'meta.json').write_text(
@@ -361,7 +404,66 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         return {
             'upload_id': upload_id,
             'filename': safe_name,
+            'mode': body.mode,
             'total_chunks': body.total_chunks,
+            'total_files': body.total_files,
+        }
+
+    @protected.post('/api/uploads/{upload_id}/files')
+    async def upload_folder_files(
+        upload_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        st = _get_settings(request)
+        upload_dir, meta = _resolve_upload_session(st.storage_dir, upload_id)
+        if meta.get('mode') != 'folder':
+            raise HTTPException(status_code=400, detail='Upload session is not in folder mode.')
+
+        extract_root = (upload_dir / 'extracted').resolve()
+        extract_root.mkdir(parents=True, exist_ok=True)
+
+        form = await request.form(max_files=5000, max_fields=10000)
+        file_items: list[Any] = []
+        written_count = 0
+        total_bytes = 0
+        try:
+            raw_files = form.getlist('files') if hasattr(form, 'getlist') else []
+            file_items = [item for item in raw_files if hasattr(item, 'read')]
+            if not file_items:
+                for val in form.values():
+                    if hasattr(val, 'read'):
+                        file_items.append(val)
+            if not file_items:
+                raise HTTPException(status_code=400, detail='No files provided in multipart upload.')
+
+            raw_paths = [str(p) for p in form.getlist('paths')] if hasattr(form, 'getlist') else []
+            for idx, item in enumerate(file_items):
+                rel_raw = raw_paths[idx] if idx < len(raw_paths) else (getattr(item, 'filename', '') or '')
+                rel_path = _validate_relative_upload_path(rel_raw)
+                if rel_path is None:
+                    continue
+                target = (extract_root / rel_path).resolve()
+                if target == extract_root or not target.is_relative_to(extract_root):
+                    raise HTTPException(status_code=400, detail='Unsafe relative upload path.')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open('wb') as dst:
+                    while True:
+                        buf = await item.read(_CHUNK_COPY_SIZE)
+                        if not buf:
+                            break
+                        dst.write(buf)
+                        total_bytes += len(buf)
+                written_count += 1
+        finally:
+            for item in file_items:
+                if hasattr(item, 'close'):
+                    await item.close()
+            await form.close()
+
+        return {
+            'upload_id': upload_id,
+            'files_written': written_count,
+            'bytes_written': total_bytes,
         }
 
     @protected.put('/api/uploads/{upload_id}/chunk/{chunk_index}')
@@ -419,7 +521,6 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         st = _get_settings(request)
         upload_dir, meta = _resolve_upload_session(st.storage_dir, upload_id)
-        safe_name = _validate_upload_filename(meta['filename'])
         inspect_file = upload_dir / 'inspect.json'
         if inspect_file.is_file():
             cached = json.loads(inspect_file.read_text(encoding='utf-8'))
@@ -432,6 +533,37 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 'recommended_uid': cached.get('recommended_uid'),
             }
 
+        if meta.get('mode') == 'folder':
+            extract_dir = upload_dir / 'extracted'
+            if not extract_dir.is_dir() or not any(p.is_file() for p in extract_dir.rglob('*')):
+                raise HTTPException(status_code=400, detail='No files uploaded in folder session.')
+            try:
+                info = inspect_extracted_dir(
+                    extract_dir,
+                    dicom_kind='dicom_folder',
+                    nifti_kind='nifti_folder',
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            cached_payload = {
+                'upload_id': upload_id,
+                'kind': info['kind'],
+                'series': info['series'],
+                'recommended_uid': info['recommended_uid'],
+                'sha256': '',
+            }
+            inspect_file.write_text(
+                json.dumps(cached_payload, ensure_ascii=False, indent=2),
+                encoding='utf-8',
+            )
+            return {
+                'upload_id': upload_id,
+                'kind': info['kind'],
+                'series': info['series'],
+                'recommended_uid': info['recommended_uid'],
+            }
+
+        safe_name = _validate_upload_filename(meta['filename'])
         assembled_path = upload_dir / '_assembled' / safe_name
         actual_sha256 = _assemble_chunks_to_file(
             upload_dir,
@@ -479,37 +611,47 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         executor = _get_executor(request)
         registry = _get_registry(request)
         upload_dir, meta = _resolve_upload_session(st.storage_dir, upload_id)
-        safe_name = _validate_upload_filename(meta['filename'])
+        is_folder_mode = meta.get('mode') == 'folder'
 
         job_id = uuid4().hex
         job_dir = st.storage_dir / job_id
         input_dir = job_dir / '_input'
         input_dir.mkdir(parents=True, exist_ok=True)
-        assembled_path = input_dir / safe_name
         preextracted_dir: Path | None = None
 
         inspect_file = upload_dir / 'inspect.json'
         try:
-            if inspect_file.is_file():
-                cached = json.loads(inspect_file.read_text(encoding='utf-8'))
-                if body and body.sha256 and cached.get('sha256', '').lower() != body.sha256.strip().lower():
-                    raise HTTPException(status_code=400, detail='Uploaded file SHA-256 mismatch.')
+            if is_folder_mode:
+                _validate_folder_name(meta['filename'])
                 extracted_src = upload_dir / 'extracted'
-                assembled_src = upload_dir / '_assembled' / safe_name
-                if extracted_src.is_dir():
-                    preextracted_dir = job_dir / '_extracted'
-                    shutil.move(str(extracted_src), str(preextracted_dir))
-                elif assembled_src.is_file():
-                    shutil.move(str(assembled_src), str(assembled_path))
-                else:
-                    raise HTTPException(status_code=400, detail='Upload session data is missing.')
+                if not extracted_src.is_dir() or not any(p.is_file() for p in extracted_src.rglob('*')):
+                    raise HTTPException(status_code=400, detail='No files uploaded in folder session.')
+                preextracted_dir = job_dir / '_extracted'
+                shutil.move(str(extracted_src), str(preextracted_dir))
+                assembled_path = preextracted_dir
             else:
-                _assemble_chunks_to_file(
-                    upload_dir,
-                    meta,
-                    assembled_path,
-                    expected_sha256=(body.sha256 if body else None),
-                )
+                safe_name = _validate_upload_filename(meta['filename'])
+                assembled_path = input_dir / safe_name
+                if inspect_file.is_file():
+                    cached = json.loads(inspect_file.read_text(encoding='utf-8'))
+                    if body and body.sha256 and cached.get('sha256', '').lower() != body.sha256.strip().lower():
+                        raise HTTPException(status_code=400, detail='Uploaded file SHA-256 mismatch.')
+                    extracted_src = upload_dir / 'extracted'
+                    assembled_src = upload_dir / '_assembled' / safe_name
+                    if extracted_src.is_dir():
+                        preextracted_dir = job_dir / '_extracted'
+                        shutil.move(str(extracted_src), str(preextracted_dir))
+                    elif assembled_src.is_file():
+                        shutil.move(str(assembled_src), str(assembled_path))
+                    else:
+                        raise HTTPException(status_code=400, detail='Upload session data is missing.')
+                else:
+                    _assemble_chunks_to_file(
+                        upload_dir,
+                        meta,
+                        assembled_path,
+                        expected_sha256=(body.sha256 if body else None),
+                    )
         except Exception:
             shutil.rmtree(job_dir, ignore_errors=True)
             raise
@@ -520,12 +662,18 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             if body and body.case_label and body.case_label.strip()
             else f'Ca CT #{job_id[:8]}'
         )
+        safe_patient_name = (
+            body.patient_name.strip()[:120]
+            if body and body.patient_name and body.patient_name.strip()
+            else ''
+        )
         job = store.create_job(
             job_id,
             status='queued',
             progress_pct=0,
             message='Đã ghép tệp hoàn chỉnh, đang chờ xử lý...',
             case_label=safe_label,
+            patient_name=safe_patient_name,
         )
         series_uid = (
             body.series_uid.strip()
@@ -542,6 +690,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             prototype_bank=getattr(request.app.state, 'prototype_bank', None),
             series_uid=series_uid,
             case_label=safe_label,
+            patient_name=safe_patient_name or None,
             source_category='Web Upload',
             cleanup_input_file=True,
             fast=(body.fast if body else None),

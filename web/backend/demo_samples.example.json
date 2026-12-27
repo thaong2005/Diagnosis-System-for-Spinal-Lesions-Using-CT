@@ -1,11 +1,92 @@
 [
   {
-    "sample_id": "sample-01",
-    "title": "Ca mẫu ẩn danh #01 — Khảo sát cột sống ngực-thắt lưng",
-    "description": "Dữ liệu CT đã định vị sẵn nhãn đốt sống T10–L5 để demo suy luận 3 Trụ cột AI tức thì.",
-    "ct_path": "data/processed/case_053/ct_hu.npy",
-    "mask_path": "data/processed/case_053/localization_mc/vertebrae.nii.gz",
+    "sample_id": "sample-a0",
+    "title": "Tổn thương nhỏ không mất vững",
+    "description": "Gãy mỏm ngang hoặc mỏm gai, không làm mất vững cấu trúc cột sống.",
+    "ct_path": "data/processed/case_a0/ct_hu.npy",
+    "mask_path": "data/processed/case_a0/localization_mc/vertebrae.nii.gz",
     "series_uid": null,
-    "tags": ["T10-L5", "Pre-segmented", "Ẩn danh"]
+    "tags": ["A0", "T10-L5", "Pre-segmented"]
+  },
+  {
+    "sample_id": "sample-a1",
+    "title": "Gãy lún chêm (Wedge Compression)",
+    "description": "Xẹp một mâm đốt (thường bờ trước), thành sau thân đốt còn nguyên vẹn.",
+    "ct_path": "data/processed/case_a1/ct_hu.npy",
+    "mask_path": "data/processed/case_a1/localization_mc/vertebrae.nii.gz",
+    "series_uid": null,
+    "tags": ["A1", "T10-L5", "Pre-segmented"]
+  },
+  {
+    "sample_id": "sample-a2",
+    "title": "Gãy chẻ thân đốt (Split / Pincer)",
+    "description": "Đường gãy chẻ qua cả hai mâm đốt, không tổn thương thành sau.",
+    "ct_path": "data/processed/case_a2/ct_hu.npy",
+    "mask_path": "data/processed/case_a2/localization_mc/vertebrae.nii.gz",
+    "series_uid": null,
+    "tags": ["A2", "T10-L5", "Pre-segmented"]
+  },
+  {
+    "sample_id": "sample-a3",
+    "title": "Vỡ thân đốt không hoàn toàn (Incomplete Burst)",
+    "description": "Tổn thương một mâm đốt kèm vỡ thành sau, có thể đẩy mảnh vào ống sống.",
+    "ct_path": "data/processed/case_a3/ct_hu.npy",
+    "mask_path": "data/processed/case_a3/localization_mc/vertebrae.nii.gz",
+    "series_uid": null,
+    "tags": ["A3", "T10-L5", "Pre-segmented"]
+  },
+  {
+    "sample_id": "sample-a4",
+    "title": "Vỡ nát thân đốt hoàn toàn (Complete Burst)",
+    "description": "Tổn thương cả hai mâm đốt và thành sau thân đốt sống.",
+    "ct_path": "data/processed/case_a4/ct_hu.npy",
+    "mask_path": "data/processed/case_a4/localization_mc/vertebrae.nii.gz",
+    "series_uid": null,
+    "tags": ["A4", "T10-L5", "Pre-segmented"]
+  },
+  {
+    "sample_id": "sample-b1",
+    "title": "Tổn thương dải căng sau qua xương (Chance)",
+    "description": "Đường gãy xuyên xương đơn tầng đi qua phức hợp căng sau (chưa có dữ liệu CT mẫu).",
+    "ct_path": "",
+    "mask_path": "",
+    "series_uid": null,
+    "tags": ["B1", "T10-L5"]
+  },
+  {
+    "sample_id": "sample-b2",
+    "title": "Tổn thương dải căng sau (PLC)",
+    "description": "Đứt/giãn phức hợp dây chằng hoặc khớp mấu phía sau, có thể kèm gãy thân đốt.",
+    "ct_path": "data/processed/case_b2/ct_hu.npy",
+    "mask_path": "data/processed/case_b2/localization_mc/vertebrae.nii.gz",
+    "series_uid": null,
+    "tags": ["B2", "T10-L5", "Pre-segmented"]
+  },
+  {
+    "sample_id": "sample-b3",
+    "title": "Tổn thương ưỡn quá mức (Hyperextension)",
+    "description": "Tách rộng dây chằng/đĩa đệm phía trước do cơ chế ưỡn quá mức.",
+    "ct_path": "data/processed/case_b3/ct_hu.npy",
+    "mask_path": "data/processed/case_b3/localization_mc/vertebrae.nii.gz",
+    "series_uid": null,
+    "tags": ["B3", "C1-S1", "Pre-segmented"]
+  },
+  {
+    "sample_id": "sample-c",
+    "title": "Gãy trật mất vững 3 cột (Translation)",
+    "description": "Di lệch hoặc xoay thân đốt sống gây mất vững hoàn toàn cột sống.",
+    "ct_path": "data/processed/case_c/ct_hu.npy",
+    "mask_path": "data/processed/case_c/localization_mc/vertebrae.nii.gz",
+    "series_uid": null,
+    "tags": ["C", "T10-L5", "Pre-segmented"]
+  },
+  {
+    "sample_id": "sample-normal",
+    "title": "Cột sống bình thường (Đối chứng)",
+    "description": "Không có dấu hiệu gãy xẹp hay mất vững thân đốt sống.",
+    "ct_path": "data/processed/case_normal/ct_hu.npy",
+    "mask_path": "data/processed/case_normal/localization_mc/vertebrae.nii.gz",
+    "series_uid": null,
+    "tags": ["Normal", "T10-L5", "Pre-segmented"]
   }
 ]

@@ -1278,6 +1278,119 @@ class WebBackendTests(unittest.TestCase):
             self.assertEqual(res_json['top1_level'], 'T12')
             self.assertEqual(res_json['top1_class'], 'A4')
 
+    def test_folder_upload_batch_inspect_series_and_patient_name_toggle(self):
+        zip_bytes = _build_dicom_zip_bytes(num_axial_slices=20)
+        dicom_files: list[tuple[str, bytes]] = []
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), 'r') as zf:
+            for info in zf.infolist():
+                if not info.is_dir():
+                    dicom_files.append((info.filename, zf.read(info.filename)))
+        self.assertGreaterEqual(len(dicom_files), 22)
+
+        def fake_seg(localize_input, seg_out_dir, _settings, series_uid=None, fast=None, **_kwargs):
+            from spinal_ct.ct_io import load_ct
+            ct = load_ct(localize_input, series_uid=series_uid)
+            arr = np.zeros(tuple(reversed(ct.GetSize())), dtype=np.uint8)
+            arr[4:16, 2:6, 2:6] = LEVELS.index('L1') + 1
+            m = sitk.GetImageFromArray(arr)
+            m.CopyInformation(ct)
+            seg_out_dir.mkdir(parents=True, exist_ok=True)
+            out_mask = seg_out_dir / 'vertebrae.nii.gz'
+            sitk.WriteImage(m, str(out_mask))
+            return out_mask
+
+        app = create_app(self._make_settings())
+        with (
+            patch('web.backend.main.get_aospine_inference_engine', return_value=None),
+            patch('web.backend.main.get_aospine_prototype_bank', return_value=None),
+            patch('web.backend.pipeline._run_totalsegmentator', side_effect=fake_seg),
+            patch('web.backend.pipeline.run_morphometry_and_classification', return_value=_fake_diagnosis_result('L1', 'A3')),
+            TestClient(app) as client,
+        ):
+            # 1) Anonymized folder upload (patient_name omitted -> must stay None, not leak folder name)
+            init_anon = client.post(
+                '/api/uploads/init',
+                json={'filename': 'Nguyen_Van_B', 'mode': 'folder', 'total_files': len(dicom_files)},
+            )
+            self.assertEqual(init_anon.status_code, 200, init_anon.text)
+            uid_anon = init_anon.json()['upload_id']
+
+            mid = len(dicom_files) // 2
+            for batch in (dicom_files[:mid], dicom_files[mid:]):
+                files_payload = [
+                    ('files', (Path(rel).name, data, 'application/octet-stream'))
+                    for rel, data in batch
+                ]
+                data_payload = {'paths': [f'Nguyen_Van_B/{rel}' for rel, _ in batch]}
+                up = client.post(f'/api/uploads/{uid_anon}/files', files=files_payload, data=data_payload)
+                self.assertEqual(up.status_code, 200, up.text)
+                self.assertEqual(up.json()['files_written'], len(batch))
+
+            insp = client.post(f'/api/uploads/{uid_anon}/inspect-series')
+            self.assertEqual(insp.status_code, 200, insp.text)
+            insp_json = insp.json()
+            self.assertEqual(insp_json['kind'], 'dicom_folder')
+            self.assertIsNotNone(insp_json['recommended_uid'])
+
+            comp_anon = client.post(
+                f'/api/uploads/{uid_anon}/complete',
+                json={'series_uid': insp_json['recommended_uid'], 'fast': True},
+            )
+            self.assertEqual(comp_anon.status_code, 200, comp_anon.text)
+            job_anon_id = comp_anon.json()['job_id']
+            self.assertIsNone(comp_anon.json()['patient_name'])
+            self._wait_job_terminal(client, job_anon_id)
+            res_anon = client.get(f'/api/jobs/{job_anon_id}/result').json()
+            self.assertIsNone(res_anon['patient_name'])
+            self.assertNotIn('Nguyen_Van_B', client.get('/api/jobs').text)
+
+            # 2) Folder upload with explicit patient_name (when anonymize toggle is off)
+            init_named = client.post(
+                '/api/uploads/init',
+                json={'filename': 'Tran_Thi_C', 'mode': 'folder', 'total_files': len(dicom_files)},
+            )
+            uid_named = init_named.json()['upload_id']
+            up_all = client.post(
+                f'/api/uploads/{uid_named}/files',
+                files=[('files', (Path(rel).name, data, 'application/octet-stream')) for rel, data in dicom_files],
+                data={'paths': [f'Tran_Thi_C/{rel}' for rel, _ in dicom_files]},
+            )
+            self.assertEqual(up_all.status_code, 200, up_all.text)
+            comp_named = client.post(
+                f'/api/uploads/{uid_named}/complete',
+                json={'patient_name': 'Tran_Thi_C', 'fast': True},
+            )
+            self.assertEqual(comp_named.status_code, 200, comp_named.text)
+            job_named_id = comp_named.json()['job_id']
+            self.assertEqual(comp_named.json()['patient_name'], 'Tran_Thi_C')
+            self._wait_job_terminal(client, job_named_id)
+            res_named = client.get(f'/api/jobs/{job_named_id}/result').json()
+            self.assertEqual(res_named['patient_name'], 'Tran_Thi_C')
+
+    def test_folder_upload_blocks_path_traversal_and_empty_folder(self):
+        app = create_app(self._make_settings())
+        with (
+            patch('web.backend.main.get_aospine_inference_engine', return_value=None),
+            patch('web.backend.main.get_aospine_prototype_bank', return_value=None),
+            TestClient(app) as client,
+        ):
+            init = client.post('/api/uploads/init', json={'filename': 'safe_folder', 'mode': 'folder'})
+            self.assertEqual(init.status_code, 200, init.text)
+            uid = init.json()['upload_id']
+
+            for bad_path in ('../evil.dcm', '/abs/evil.dcm', 'C:\\evil.dcm'):
+                r = client.post(
+                    f'/api/uploads/{uid}/files',
+                    files=[('files', ('evil.dcm', b'123', 'application/octet-stream'))],
+                    data={'paths': [bad_path]},
+                )
+                self.assertEqual(r.status_code, 400, f'Expected 400 for {bad_path}')
+                self.assertIn('Unsafe relative upload path', r.json()['detail'])
+
+            # Empty folder cannot be inspected or completed
+            self.assertEqual(client.post(f'/api/uploads/{uid}/inspect-series').status_code, 400)
+            self.assertEqual(client.post(f'/api/uploads/{uid}/complete').status_code, 400)
+
 
 if __name__ == '__main__':
     unittest.main()
