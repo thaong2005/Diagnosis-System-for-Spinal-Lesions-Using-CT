@@ -1,4 +1,6 @@
 """AO Spine fuzzy clinical reasoning, probabilistic decision tree, and vertebra ranking."""
+import json
+from pathlib import Path
 from typing import Any
 import numpy as np
 
@@ -10,6 +12,8 @@ from spinal_ct.localization import (
     ANATOMICAL_REFERENCE_LEVELS,
     get_region_biomech_config,
 )
+
+DEFAULT_CALIBRATION_PATH = Path(__file__).resolve().parents[1] / 'models' / 'confidence_calibration.json'
 
 # Standard international AO Spine classes and severity weights
 AOSPINE_CLASSES = ('C', 'B3', 'B2', 'A4', 'A3', 'A2', 'A1', 'A0', 'Normal')
@@ -70,6 +74,76 @@ def fuzzy_sigmoid(x: float, threshold: float, temperature: float, invert: bool =
     diff_clipped = float(np.clip(diff, -50.0, 50.0))
     p = 1.0 / (1.0 + np.exp(-diff_clipped))
     return float(np.clip(p, 0.01, 0.99))
+
+
+def apply_temperature_scaling(
+    class_probs: dict[str, float],
+    temperature: float,
+) -> dict[str, float]:
+    """Apply post-hoc temperature scaling over positive probability classes.
+
+    Preserves exact argmax ordering, structural zero classes (e.g. A2=0.0 without
+    coronal split, C=0.0 without translation), and unit probability sum.
+    """
+    temp = float(temperature)
+    if not np.isfinite(temp) or temp <= 0.0:
+        raise ValueError(f"temperature must be finite and > 0, got {temperature!r}")
+
+    keys = list(class_probs.keys())
+    if not keys:
+        return {}
+
+    if abs(temp - 1.0) <= 1e-9:
+        raw = np.array([max(0.0, float(class_probs[k])) for k in keys], dtype=np.float64)
+        tot = float(raw.sum())
+        if tot > 0.0:
+            raw = raw / tot
+        return {k: round(float(raw[i]), 4) for i, k in enumerate(keys)}
+
+    active_idx = [i for i, k in enumerate(keys) if float(class_probs[k]) > 0.0]
+    if not active_idx:
+        return {k: 0.0 for k in keys}
+
+    vals = np.clip(
+        np.array([float(class_probs[keys[i]]) for i in active_idx], dtype=np.float64),
+        1e-6,
+        1.0,
+    )
+    logits = np.log(vals) / temp
+    logits = logits - float(np.max(logits))
+    ex = np.exp(logits)
+    ex = ex / float(np.sum(ex))
+
+    out = {k: 0.0 for k in keys}
+    for pos, i in enumerate(active_idx):
+        out[keys[i]] = round(float(ex[pos]), 4)
+    return out
+
+
+def load_confidence_calibration_temperature(
+    config_path: str | Path | None = None,
+    fold_id: int | None = None,
+) -> float:
+    """Load calibrated temperature from JSON config with graceful fallback to 1.0."""
+    path = Path(config_path) if config_path is not None else DEFAULT_CALIBRATION_PATH
+    if not path.is_file():
+        return 1.0
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or data.get('enabled', True) is False:
+            return 1.0
+        if fold_id is not None:
+            fold_map = data.get('fold_temperatures')
+            if isinstance(fold_map, dict) and str(fold_id) in fold_map:
+                t_fold = float(fold_map[str(fold_id)])
+                if np.isfinite(t_fold) and t_fold > 0.0:
+                    return t_fold
+        t_val = float(data.get('temperature', 1.0))
+        if np.isfinite(t_val) and t_val > 0.0:
+            return t_val
+    except Exception:
+        return 1.0
+    return 1.0
 
 
 def is_classic_wedge_fracture(metrics: dict[str, Any], s_ep2: float = 0.0) -> bool:
@@ -304,6 +378,8 @@ def compute_anatomical_rule_probabilities(metrics: dict[str, Any]) -> dict[str, 
 def evaluate_aospine_decision_tree(
     metrics: dict[str, Any],
     fused_concept_probs: dict[str, float] | None = None,
+    *,
+    calibration_temperature: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate AO Spine hierarchical decision tree from anatomical probabilities.
 
@@ -446,23 +522,30 @@ def evaluate_aospine_decision_tree(
     s_bc = max(s_c, s_ant_tb, s_b2_eff)
     s_bc_normal = max(s_c, s_ant_tb, s_post_tb)
 
+    if s_c >= 0.65:
+        rem_a = (1.0 - s_c) * (1.0 - s_ant_tb) * (1.0 - s_b2_eff)
+        rem_norm = (1.0 - s_c) * (1.0 - s_ant_tb) * (1.0 - s_post_tb)
+    else:
+        rem_a = 1.0 - s_bc
+        rem_norm = 1.0 - s_bc_normal
+
     raw_scores = {
         'C': s_c,
         'B3': (1.0 - s_c) * s_ant_tb,
         'B2': (1.0 - s_c) * (1.0 - s_ant_tb) * s_b2_eff if (s_frac >= 0.40 or s_c >= 0.40) else 0.0,
-        'A4': (1.0 - s_bc) * s_frac * s_pw * s_ep2,
-        'A3': (1.0 - s_bc) * s_frac * s_pw * (1.0 - s_ep2),
-        'A0': (1.0 - s_bc) * (1.0 - s_frac) * 0.05,
-        'Normal': (1.0 - s_bc_normal) * (1.0 - s_frac),
+        'A4': rem_a * s_frac * s_pw * s_ep2,
+        'A3': rem_a * s_frac * s_pw * (1.0 - s_ep2),
+        'A0': rem_a * (1.0 - s_frac) * 0.05,
+        'Normal': rem_norm * (1.0 - s_frac),
     }
 
     # A1 vs A2 routing: only activate A2 branch when explicit coronal split is present (> 2.0 mm)
     if s_split > 0.0:
-        raw_scores['A2'] = (1.0 - s_bc) * s_frac * (1.0 - s_pw) * s_split
-        raw_scores['A1'] = (1.0 - s_bc) * s_frac * (1.0 - s_pw) * (1.0 - s_split)
+        raw_scores['A2'] = rem_a * s_frac * (1.0 - s_pw) * s_split
+        raw_scores['A1'] = rem_a * s_frac * (1.0 - s_pw) * (1.0 - s_split)
     else:
         raw_scores['A2'] = 0.0
-        raw_scores['A1'] = (1.0 - s_bc) * s_frac * (1.0 - s_pw)
+        raw_scores['A1'] = rem_a * s_frac * (1.0 - s_pw)
 
     total_raw = sum(raw_scores.values())
     class_probs = {k: float(v / max(total_raw, 1e-6)) for k, v in raw_scores.items()}
@@ -474,12 +557,14 @@ def evaluate_aospine_decision_tree(
         predicted_class = max(abnormal_candidates, key=abnormal_candidates.get)
     confidence = float(class_probs[predicted_class])
 
+    used_burst_split = False
     if predicted_class in ('A1', 'A2'):
         p_burst = float(class_probs.get('A3', 0.0)) + float(class_probs.get('A4', 0.0))
         p_non_burst = float(class_probs.get('A1', 0.0)) + float(class_probs.get('A2', 0.0))
         if p_burst > p_non_burst:
             predicted_class = 'A4' if class_probs.get('A4', 0.0) >= class_probs.get('A3', 0.0) else 'A3'
             confidence = float(p_burst)
+            used_burst_split = True
 
     # Check for Classic A1 Wedge Guard
     is_classic_a1_wedge = is_classic_wedge_fracture(metrics, s_ep2=s_ep2)
@@ -525,6 +610,19 @@ def evaluate_aospine_decision_tree(
         rejection_reasons.append(f'Độ tin cậy phân loại chưa đủ cao (confidence={confidence:.2f} < 0.45, p_abnormal={p_abnormal:.2f} < 0.70)')
 
     is_indeterminate = len(rejection_reasons) > 0
+
+    # Post-hoc temperature scaling for fractured vertebrae (preserves predicted_class, is_indeterminate & Normal)
+    eff_temp = (
+        load_confidence_calibration_temperature()
+        if calibration_temperature is None
+        else float(calibration_temperature)
+    )
+    if abs(eff_temp - 1.0) > 1e-9 and predicted_class not in ('Normal', 'A0'):
+        class_probs = apply_temperature_scaling(class_probs, eff_temp)
+        if used_burst_split:
+            confidence = float(class_probs.get('A3', 0.0) + class_probs.get('A4', 0.0))
+        else:
+            confidence = float(class_probs[predicted_class])
 
     # Clinical Rationale Generation (Tiếng Việt súc tích)
     level_name = str(metrics.get('level', 'Đốt sống'))
@@ -620,6 +718,8 @@ def evaluate_aospine_decision_tree(
 def rank_and_classify_spine(
     vertebrae_metrics: list[dict[str, Any]],
     fused_concept_probs_list: list[dict[str, float]] | None = None,
+    *,
+    calibration_temperature: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate and rank a sequence of vertebrae (e.g. T10 to L5) by lesion severity.
 
@@ -649,7 +749,11 @@ def rank_and_classify_spine(
 
     for idx, item in enumerate(vertebrae_metrics):
         fused = fused_concept_probs_list[idx] if fused_concept_probs_list else None
-        res = evaluate_aospine_decision_tree(item, fused_concept_probs=fused)
+        res = evaluate_aospine_decision_tree(
+            item,
+            fused_concept_probs=fused,
+            calibration_temperature=calibration_temperature,
+        )
         evaluations.append(res)
 
     # Smart intervertebral pairing resolution for B2/B3/C
