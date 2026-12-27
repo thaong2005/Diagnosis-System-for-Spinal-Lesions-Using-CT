@@ -56,7 +56,7 @@ from spinal_ct.morphometry import (
     detect_broken_spine_mask,
 )
 from spinal_ct.aospine_fusion import fuse_and_classify_spine
-from spinal_ct.aospine_rules import rank_and_classify_spine
+from spinal_ct.aospine_rules import load_confidence_calibration_temperature, rank_and_classify_spine
 
 AOSPINE_6CLASSES = ['A1', 'A3', 'A4', 'B2', 'B3', 'C']
 AOSPINE_7CLASSES = ['Normal', 'A1', 'A3', 'A4', 'B2', 'B3', 'C']
@@ -263,6 +263,7 @@ def run_morphometry_and_classification(
     prototype_bank: Any = None,
     sequence_context_engine: Any = None,
     enable_sequence_context: bool = True,
+    calibration_temperature: float | None = None,
 ) -> dict[str, Any]:
     """Extract vertebral morphometry and execute Production Three-Pillar AI Fusion.
 
@@ -307,6 +308,7 @@ def run_morphometry_and_classification(
                 prototype_bank=prototype_bank,
                 sequence_context_engine=sequence_context_engine,
                 enable_sequence_context=enable_sequence_context,
+                calibration_temperature=calibration_temperature,
             )
             if diag_res.get('ranked_vertebrae'):
                 return diag_res
@@ -373,6 +375,7 @@ def run_morphometry_and_classification(
         inter,
         sequence_context_engine=sequence_context_engine,
         enable_sequence_context=enable_sequence_context,
+        calibration_temperature=calibration_temperature,
     )
     return ranked
 
@@ -671,6 +674,8 @@ def run_batch_diagnosis(
     existing_masks_only: bool = False,
     single_best: bool = False,
     enable_sequence_context: bool = True,
+    calibration_temperature: float | None = None,
+    save_per_patient: bool = True,
 ) -> dict[str, Any]:
     """Run batch diagnosis in Production mode or strict 5-Fold Out-Of-Fold (OOF) mode."""
     import spinal_ct.morphometry as morph_mod
@@ -938,6 +943,15 @@ def run_batch_diagnosis(
                         raise FileNotFoundError("Không tìm thấy tệp mask sau phân đoạn.")
 
             # 4. Run Three-Pillar AI Fusion
+            eff_cal_temp = (
+                float(calibration_temperature)
+                if calibration_temperature is not None
+                else (
+                    load_confidence_calibration_temperature(fold_id=fold_id)
+                    if oof and fold_id is not None
+                    else load_confidence_calibration_temperature()
+                )
+            )
             fold_note = f" [OOF Fold {fold_id}{' Rare-Challenge' if is_rare_challenge else ''}]" if oof else ""
             print(f"  -> Thực thi Hợp nhất 3 Trụ cột AI{fold_note} từ mask {best_mask.name}...")
             t_diag_start = time.time()
@@ -950,6 +964,7 @@ def run_batch_diagnosis(
                 prototype_bank=fold_bank,
                 sequence_context_engine=fold_seq_engine,
                 enable_sequence_context=enable_sequence_context,
+                calibration_temperature=eff_cal_temp,
             )
             elapsed_diag = time.time() - t_diag_start
 
@@ -1022,6 +1037,7 @@ def run_batch_diagnosis(
                                 prototype_bank=fold_bank,
                                 sequence_context_engine=fold_seq_engine,
                                 enable_sequence_context=enable_sequence_context,
+                                calibration_temperature=eff_cal_temp,
                             )
                             best_mask = refined_mask
                             diag_res = refined_diag_res
@@ -1124,7 +1140,8 @@ def run_batch_diagnosis(
                 },
                 'created_at': time.strftime('%Y-%m-%d %H:%M:%S'),
             }
-            diag_file.write_text(json.dumps(save_payload, ensure_ascii=False, indent=2), encoding='utf-8')
+            if save_per_patient:
+                diag_file.write_text(json.dumps(save_payload, ensure_ascii=False, indent=2), encoding='utf-8')
 
             results.append({
                 'category': cat,
@@ -1389,6 +1406,8 @@ def main():
     parser.add_argument('--single-best', action='store_true', default=False, help='Use single best checkpoint instead of 5-fold ensemble in Production mode')
     parser.add_argument('--enable-sequence-context', dest='enable_sequence_context', action='store_true', default=True, help='Enable Stage-4 SpineSequenceContextRefiner (default: True)')
     parser.add_argument('--no-sequence-context', dest='enable_sequence_context', action='store_false', help='Disable Stage-4 SpineSequenceContextRefiner to reproduce GĐ3B baseline')
+    parser.add_argument('--calibration-temperature', type=float, default=None, help='Optional post-hoc calibration temperature override (default: autoload models/confidence_calibration.json)')
+    parser.add_argument('--no-save-per-patient', dest='save_per_patient', action='store_false', default=True, help='Do not overwrite per-patient diagnosis_result.json files')
     parser.add_argument('--output', type=str, default=None, help='Optional output summary JSON path')
     args = parser.parse_args()
 
@@ -1407,6 +1426,8 @@ def main():
         existing_masks_only=args.existing_masks_only,
         single_best=args.single_best,
         enable_sequence_context=args.enable_sequence_context,
+        calibration_temperature=args.calibration_temperature,
+        save_per_patient=args.save_per_patient,
     )
 
 

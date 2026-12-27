@@ -2313,6 +2313,7 @@ class BodySession:
         prototype_bank: Any = None,
         sequence_context_engine: Any = None,
         enable_sequence_context: bool = True,
+        calibration_temperature: float | None = None,
     ) -> dict:
         """Fast (< 10 ms) real-time recomputation of AO Spine classification."""
         self._ensure_posterior_arch()
@@ -2554,6 +2555,7 @@ class BodySession:
                     prototype_results_list=proto_results_list,
                     sequence_context_engine=seq_engine,
                     enable_sequence_context=enable_sequence_context,
+                    calibration_temperature=calibration_temperature,
                 )
 
                 tot = len(ranked_result['ranked_vertebrae'])
@@ -2679,6 +2681,7 @@ class BodySession:
                 dl_concept_probs_list=dl_concept_list,
                 dl_model_trained=(engine is not None),
                 prototype_results_list=proto_result_list,
+                calibration_temperature=calibration_temperature,
             )
             eval_res = ranked_result['ranked_vertebrae'][0]
             eval_res.setdefault('ai_mode', get_region_biomech_config(self.level)['ai_mode'])
@@ -2988,6 +2991,7 @@ class SpineSession:
         prototype_bank: Any = None,
         sequence_context_engine: Any = None,
         enable_sequence_context: bool = True,
+        calibration_temperature: float | None = None,
     ) -> dict:
         """Fast (< 10 ms) real-time recomputation for all vertebrae in session."""
         if not self.sessions:
@@ -3004,6 +3008,7 @@ class SpineSession:
             prototype_bank=prototype_bank,
             sequence_context_engine=sequence_context_engine,
             enable_sequence_context=enable_sequence_context,
+            calibration_temperature=calibration_temperature,
         )
 
         self.ranked_vertebrae = []

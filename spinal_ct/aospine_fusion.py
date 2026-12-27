@@ -456,10 +456,12 @@ def fuse_vertebra_concept_probabilities(
 
     # Guard 4: Translation Floor Guard (phân tách Burst Collapse A3/A4 vs Dislocation C)
     if trans_mm >= effective_trans_thresh and not is_normal_consensus:
-        s_trans = max(s_trans, 0.65)
-        s_frac = max(s_frac, 0.65)
+        excess_mm = max(0.0, trans_mm - effective_trans_thresh)
+        trans_floor = round(min(0.90, 0.65 + 0.08 * excess_mm), 4)
+        s_trans = max(s_trans, trans_floor)
+        s_frac = max(s_frac, trans_floor)
         triggered_guards.append(
-            f"Translation Floor Guard (translation_mm={trans_mm:.1f}mm >= {effective_trans_thresh:.1f}mm: S_trans floored to 0.65)"
+            f"Translation Floor Guard (translation_mm={trans_mm:.1f}mm >= {effective_trans_thresh:.1f}mm: S_trans floored to {trans_floor:.2f})"
         )
     elif is_intact_lumbar_slip and trans_mm < effective_trans_thresh:
         s_trans = min(s_trans, 0.45)
@@ -630,6 +632,7 @@ def fuse_and_classify_spine(
     prototype_results_list: list[dict[str, Any]] | None = None,
     sequence_context_engine: Any = None,
     enable_sequence_context: bool = True,
+    calibration_temperature: float | None = None,
 ) -> dict[str, Any]:
     """Fuse physical rules, 2-step prototype bank, and DL visual features across spine.
 
@@ -685,6 +688,7 @@ def fuse_and_classify_spine(
     result = rank_and_classify_spine(
         vertebrae_metrics,
         fused_concept_probs_list=fused_probs_list,
+        calibration_temperature=calibration_temperature,
     )
 
     # Attach fusion_diagnostics to each ranked vertebra

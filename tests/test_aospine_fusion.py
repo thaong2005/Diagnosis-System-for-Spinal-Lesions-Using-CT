@@ -889,6 +889,36 @@ class TestAOSpineFusion(unittest.TestCase):
         res_a1 = fuse_and_classify_spine([classic_a1], [dl_a1], dl_model_trained=True, prototype_results_list=[proto_norm])
         self.assertEqual(res_a1['ranked_vertebrae'][0]['predicted_class'], 'A1')
 
+    def test_proportional_translation_floor_guard(self):
+        """Step 1: Translation Floor Guard scales linearly from 0.65 at threshold up to 0.90 cap."""
+        dl_low = {'p_pw': 0.10, 'p_ep2': 0.10, 'p_post_tb': 0.05, 'p_ant_tb': 0.01, 'p_trans': 0.10, 'p_fracture': 0.10}
+        # L1 effective_trans_thresh = 3.8mm
+        fused_38, diag_38 = fuse_vertebra_concept_probabilities(
+            {'level': 'L1', 'q_seg': 0.85, 'translation_mm': 3.8}, dl_low, dl_model_trained=True
+        )
+        self.assertAlmostEqual(fused_38['p_trans'], 0.65, places=4)
+        self.assertTrue(any('S_trans floored to 0.65' in g for g in diag_38['triggered_guards']))
+
+        fused_55, diag_55 = fuse_vertebra_concept_probabilities(
+            {'level': 'L1', 'q_seg': 0.85, 'translation_mm': 5.5}, dl_low, dl_model_trained=True
+        )
+        self.assertAlmostEqual(fused_55['p_trans'], 0.786, places=3)
+        self.assertTrue(any('S_trans floored to 0.79' in g for g in diag_55['triggered_guards']))
+
+        fused_71, diag_71 = fuse_vertebra_concept_probabilities(
+            {'level': 'L1', 'q_seg': 0.85, 'translation_mm': 7.1}, dl_low, dl_model_trained=True
+        )
+        self.assertAlmostEqual(fused_71['p_trans'], 0.90, places=4)
+        self.assertAlmostEqual(fused_71['p_fracture'], 0.90, places=4)
+        self.assertTrue(any('S_trans floored to 0.90' in g for g in diag_71['triggered_guards']))
+
+        # Intact vertebra below threshold remains unaffected
+        fused_ok, diag_ok = fuse_vertebra_concept_probabilities(
+            {'level': 'L1', 'q_seg': 0.90, 'translation_mm': 1.2}, dl_low, dl_model_trained=True
+        )
+        self.assertLess(fused_ok['p_trans'], 0.50)
+        self.assertFalse(any('Translation Floor Guard' in g for g in diag_ok['triggered_guards']))
+
 
 if __name__ == '__main__':
     unittest.main()

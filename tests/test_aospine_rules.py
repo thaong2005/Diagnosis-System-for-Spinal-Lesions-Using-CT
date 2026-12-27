@@ -2,9 +2,11 @@
 import unittest
 
 from spinal_ct.aospine_rules import (
+    apply_temperature_scaling,
     fuzzy_sigmoid,
     compute_anatomical_rule_probabilities,
     evaluate_aospine_decision_tree,
+    load_confidence_calibration_temperature,
     rank_and_classify_spine,
 )
 
@@ -721,6 +723,52 @@ class TestAOSpineRules(unittest.TestCase):
         p_burst = dict(p_t7, p_pw=0.90, p_fracture=0.95, p_anomaly=0.85)
         res_b = rank_and_classify_spine([burst_t7], [p_burst])['ranked_vertebrae'][0]
         self.assertGreater(res_b['localization_score'], 0.60)
+
+    def test_hierarchy_c_gt_b3_and_temperature_scaling_invariance(self):
+        """Step 1 & 2: C > B3 hierarchy gives C >= 0.80 when s_trans=0.85, s_ant_tb=0.70;
+        temperature scaling preserves argmax, structural zeros, unit sum, and Normal/fallback."""
+        import tempfile
+        from pathlib import Path
+
+        m_c = {'level': 'T12', 'q_seg': 0.90, 'translation_mm': 7.1, 'anterior_disc_angle_deg': 27.0}
+        probs_cb3 = {
+            'p_trans': 0.85, 'p_ant_tb': 0.70, 'p_post_tb': 0.05,
+            'p_pw': 0.20, 'p_ep2': 0.10, 'p_fracture': 0.85, 'p_split': 0.0,
+        }
+        res_c = evaluate_aospine_decision_tree(m_c, fused_concept_probs=probs_cb3, calibration_temperature=1.0)
+        self.assertEqual(res_c['predicted_class'], 'C')
+        self.assertGreaterEqual(res_c['confidence'], 0.80)
+
+        # Argmax, structural zero (A2=0.0), and unit sum invariance across T > 0
+        orig_probs = res_c['class_probabilities']
+        for temp in (0.3, 0.7, 1.0, 1.5, 2.0):
+            scaled = apply_temperature_scaling(orig_probs, temp)
+            self.assertEqual(max(scaled, key=scaled.get), 'C')
+            self.assertEqual(scaled['A2'], 0.0)
+            self.assertAlmostEqual(sum(scaled.values()), 1.0, places=3)
+
+            res_t = evaluate_aospine_decision_tree(m_c, fused_concept_probs=probs_cb3, calibration_temperature=temp)
+            self.assertEqual(res_t['predicted_class'], 'C')
+            self.assertAlmostEqual(res_t['confidence'], scaled['C'], places=3)
+
+        # Normal vertebra confidence is NOT altered by calibration temperature
+        m_norm = {'level': 'L2', 'ha_hp_ratio': 1.0, 'hm_hp_ratio': 1.0, 'relative_collapse_ratio': 1.0, 'q_seg': 0.92}
+        res_n1 = evaluate_aospine_decision_tree(m_norm, calibration_temperature=1.0)
+        res_n2 = evaluate_aospine_decision_tree(m_norm, calibration_temperature=1.8)
+        self.assertEqual(res_n1['predicted_class'], 'Normal')
+        self.assertEqual(res_n1['confidence'], res_n2['confidence'])
+
+        # Borderline fracture does not flip is_indeterminate under temperature scaling
+        m_border = {'level': 'T7', 'q_seg': 1.0, 'ha_hp_ratio': 1.25, 'hm_hp_ratio': 2.00, 'relative_collapse_ratio': 0.95}
+        p_border = {'p_trans': 0.02, 'p_ant_tb': 0.01, 'p_post_tb': 0.05, 'p_pw': 0.05, 'p_ep2': 0.05, 'p_fracture': 0.60, 'p_split': 0.0}
+        b1 = evaluate_aospine_decision_tree(m_border, fused_concept_probs=p_border, calibration_temperature=1.0)
+        b2 = evaluate_aospine_decision_tree(m_border, fused_concept_probs=p_border, calibration_temperature=1.5)
+        self.assertEqual(b1['is_indeterminate'], b2['is_indeterminate'])
+        self.assertFalse(b2['is_indeterminate'])
+
+        # Missing calibration config falls back cleanly to 1.0
+        with tempfile.TemporaryDirectory() as tmpd:
+            self.assertEqual(load_confidence_calibration_temperature(Path(tmpd) / 'missing.json'), 1.0)
 
 
 if __name__ == '__main__':
