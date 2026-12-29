@@ -1,6 +1,6 @@
 # Hướng dẫn Sử dụng Web Hybrid Demo
 
-Tài liệu này hướng dẫn quy trình vận hành hệ thống chẩn đoán tổn thương cột sống qua giao diện **Web Hybrid Demo** (FastAPI + React/Vite/Tailwind).
+Tài liệu này hướng dẫn quy trình vận hành hệ thống chẩn đoán tổn thương cột sống qua giao diện **Web Hybrid Demo** (FastAPI + React 19/Vite/Tailwind).
 
 ## 1. Cài đặt và khởi chạy
 
@@ -13,23 +13,26 @@ Tài liệu này hướng dẫn quy trình vận hành hệ thống chẩn đoá
    .\start_web_backend.bat
    ```
    *(Chế độ phát triển Hot-Reload Backend `:8000` + Vite `:5173`: chạy `.\start_web_dev.bat`.)*
+3. Di chuột vào badge trạng thái (`Online · X/3` hoặc `Offline`) trên thanh tiêu đề (`HeaderBar`) để xem trạng thái nạp của `CNN 2.5D`, `Prototype Bank`, `TotalSegmentator` và nút kiểm tra lại kết nối.
 
-## 2. Nạp dữ liệu CT đầu vào
+## 2. Nạp dữ liệu CT đầu vào và tùy chọn ẩn danh
 
 Tại màn hình khởi đầu (`InputStage`), người dùng chọn một trong hai cách:
 
-- **Tải lên CT mới:** Chọn tệp `.zip` chứa thư mục DICOM hoặc tệp `.nii` / `.nii.gz`. Hệ thống kiểm tra tính toàn vẹn hình học LPS và tự động hiển thị hộp thoại chọn **Series** nếu thư mục DICOM chứa nhiều chuỗi chụp.
-- **Chọn ca mẫu cục bộ:** Chọn từ danh sách cấu hình trong `web/backend/demo_samples.local.json` (tạo từ `demo_samples.example.json`, không đưa vào Git).
+- **Tải lên CT mới:** chọn **thư mục CT DICOM** (chọn thư mục hoặc kéo-thả đệ quy, hệ thống tải lên theo lô và tự bỏ tệp rác hệ điều hành), hoặc chọn tệp `.zip` DICOM, `.nii` / `.nii.gz`. Hệ thống kiểm tra tính toàn vẹn hình học LPS và mở hộp thoại chọn **Series** nếu có nhiều chuỗi chụp.
+- **Chọn ca mẫu cục bộ:** danh sách 1 cột gọn gồm **10 nhóm AO Spine** (`A0, A1, A2, A3, A4, B1, B2, B3, C, Normal`) kèm mô tả ngắn, cấu hình trong `web/backend/demo_samples.local.json` (sao chép từ `demo_samples.example.json`, không đưa vào Git). Nhóm nào chưa có ca CT mẫu trên đĩa hiển thị `Chưa có dữ liệu`.
 
-Theo dõi tiến trình định vị `C1–S1` qua TotalSegmentator và suy luận 3 Trụ cột AO Spine theo thời gian thực.
+**Ẩn danh bệnh nhân:** mặc định bật (`Ẩn danh BN: Bật`, lưu theo phiên trên `sessionStorage`). Khi tắt ẩn danh trên `HeaderBar` hoặc `InputStage`, tên trích từ tên tệp/thư mục đầu vào được lưu vào cột `patient_name` của tác vụ và hiển thị đồng bộ ở tiến độ, lịch sử và màn hình kết quả.
+
+Trong lúc xử lý, nếu chạy chế độ nhanh `3 mm` (`fast_3mm`) mà hàm `detect_broken_spine_mask()` phát hiện dấu hiệu vỡ mask, Backend tự động phân đoạn lại ở độ phân giải `1.5 mm` (`fast_3mm_refined_1.5mm`), kèm fallback an toàn về `fast_3mm` khi gặp lỗi.
 
 ## 3. Khảo sát 3D MPR và bảng chẩn đoán AO Spine
 
 Sau khi xử lý xong, giao diện chính (`DiagnosisView`) hiển thị:
 
-- **Khung nhìn 3D MPR (`Mpr3DViewer`):** Ba mặt phẳng trực giao **Axial**, **Sagittal**, **Coronal** kèm thanh trượt lát cắt, điều chỉnh cửa sổ sáng/tối (`WL`/`WW`), bật/tắt lớp phủ mặt nạ đốt sống (`C1–S1`) và chỉ dẫn hướng giải phẫu (`S/I/A/P/R/L`).
-- **Bảng xếp hạng đốt sống:** Hiển thị tách bạch **Điểm định vị (`Loc`)** và **Mức nặng (`Sev`)** tại banner tổng quan, danh sách xếp hạng bên trái và khung chi tiết từng đốt.
-- **Phân vùng giải phẫu (`C1–S1`):** Nhóm `C1, C2, S1` ở chế độ mốc tham chiếu giải phẫu; nhóm `C3–T9` ở chế độ `regional_2pillar`; nhóm `T10–L5` ở chế độ `full_3pillar` đầy đủ.
+- **Khung nhìn 3D MPR (`Mpr3DViewer`):** ba mặt phẳng trực giao **Axial**, **Sagittal**, **Coronal** kèm thanh trượt lát cắt, điều chỉnh cửa sổ sáng/tối (`WL`/`WW`), bật/tắt lớp phủ mặt nạ đốt sống (`C1–S1`) và chỉ dẫn hướng giải phẫu (`S/I/A/P/R/L`).
+- **Bảng xếp hạng đốt sống:** hiển thị tách bạch **Điểm định vị (`Loc`, tinh chỉnh qua Option 4B `loc_only`)** và **Mức nặng (`Sev`)** tại banner tổng quan, danh sách xếp hạng bên trái và khung chi tiết từng đốt.
+- **Phân vùng giải phẫu (`C1–S1`):** nhóm `C1, C2, S1` là mốc tham chiếu giải phẫu; nhóm `C3–T9` chạy `regional_2pillar`; nhóm `T10–L5` chạy `full_3pillar` đầy đủ.
 
 ## 4. Đo và chỉnh sửa thân đốt (`BodyReviewEditor`)
 

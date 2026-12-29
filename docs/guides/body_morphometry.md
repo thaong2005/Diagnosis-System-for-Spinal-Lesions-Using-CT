@@ -59,4 +59,4 @@ Báo cáo ghi tỷ lệ ROI có ứng viên trong ngưỡng so với tâm mask �
 
 ## Phạm vi kiểm chứng
 
-Các test dùng hình tổng hợp để kiểm tra geometry, công thức đo, bảo toàn tỷ lệ, tái lập MC, LoG, lưu/mở lại và tích hợp 3 Trụ cột AO Spine (`BodySession`/`SpineSession` và Web Backend). Phân loại AO Spine đã được tích hợp và đánh giá đến Pha 5.5c (`N = 52`), giữ nguyên nguyên tắc cần bác sĩ kiểm tra và xác nhận kết quả.
+Các test dùng hình tổng hợp để kiểm tra geometry, công thức đo, bảo toàn tỷ lệ, tái lập MC, LoG, lưu/mở lại và tích hợp 3 Trụ cột AO Spine (`BodySession`/`SpineSession` và Web Backend). Phân loại AO Spine đã tích hợp `5-Fold Ensemble`, Option 4B (`loc_only`, `Fixed-80`) và hiệu chỉnh xác suất (`T_prod = 1.4788`), đánh giá trên `N = 52` ca 5-Fold OOF và `N = 97` ca Production 8 thư mục (`main` `c705c4a`), giữ nguyên nguyên tắc cần bác sĩ kiểm tra và xác nhận kết quả.
