@@ -22,8 +22,10 @@ SOFT_TISSUE_WINDOW_WIDTH = 350.0
 # Standard Fixed Physical FOV for AO Spine ROI Extraction
 # - Body + Canal ROI: 80.0 mm (0.625 mm/pixel at 128x128)
 # - Posterior Arch ROI: 115.0 mm (~0.898 mm/pixel at 128x128) to capture adjacent spinous processes
+# - Wide-Axial ROI: 140.0 mm (~1.094 mm/pixel at 128x128) to capture transverse processes and coronal splits
 DEFAULT_PHYSICAL_FOV_MM = 80.0
 DEFAULT_ARCH_PHYSICAL_FOV_MM = 115.0
+DEFAULT_WIDE_AXIAL_FOV_MM = 140.0
 
 
 def apply_ct_window(hu_array: np.ndarray, wl: float, ww: float) -> np.ndarray:
@@ -414,4 +416,95 @@ def extract_posterior_arch_roi_25d(
     )
 
     roi_5d = np.stack([ch0, ch1, ch2, ch3, ch4], axis=0).astype(np.float32)
+    return np.clip(roi_5d, 0.0, 1.0)
+
+
+def extract_wide_axial_roi_25d(
+    ct_volume_or_slice: np.ndarray,
+    body_mask: np.ndarray,
+    spacing_xyz_mm: tuple[float, ...],
+    *,
+    whole_vert_mask_3d: np.ndarray | None = None,
+    slice_x_index: int | None = None,
+    target_size: tuple[int, int] = (128, 128),
+    fov_mm: float = DEFAULT_WIDE_AXIAL_FOV_MM,
+) -> np.ndarray:
+    """Extract 5-channel 2.5D Wide-Axial ROI (default 140.0 mm FOV) for transverse processes and A2 splits.
+
+    Channels (LPS convention: axis 0 = Z Inferior->Superior, axis 1 = Y Anterior->Posterior, axis 2 = X Right->Left):
+    - Ch 0: Axial slice at upper 1/4 of vertebral body (Bone Window WL=400, WW=1800).
+    - Ch 1: Axial slice at middle 1/2 of vertebral body (Bone Window).
+    - Ch 2: Axial slice at lower 3/4 of vertebral body (Bone Window).
+    - Ch 3: Axial Maximum Intensity Projection (MIP) across [r_min..r_max] (Bone Window).
+    - Ch 4: Axial OR-projection mask of whole_vert_mask_3d across [r_min..r_max] (zeros if omitted).
+
+    For 2D inputs or empty body masks, safely returns a zero-filled float32 array of shape (5, H, W).
+    """
+    target_h, target_w = int(target_size[0]), int(target_size[1])
+    vol = np.asarray(ct_volume_or_slice)
+    if vol.ndim != 3:
+        return np.zeros((5, target_h, target_w), dtype=np.float32)
+
+    z_dim, y_dim, x_dim = vol.shape
+    b_mask = np.asarray(body_mask, dtype=bool)
+    if b_mask.shape != (z_dim, y_dim):
+        raise ValueError(
+            f"body_mask shape {b_mask.shape} does not match sagittal dimensions {(z_dim, y_dim)}."
+        )
+
+    occupied_rows, occupied_cols = np.where(b_mask)
+    if len(occupied_rows) == 0:
+        return np.zeros((5, target_h, target_w), dtype=np.float32)
+
+    sx = float(spacing_xyz_mm[0]) if len(spacing_xyz_mm) >= 3 else 1.0
+    sy = float(spacing_xyz_mm[1]) if len(spacing_xyz_mm) >= 3 else 1.0
+
+    mid_x = int(np.clip(slice_x_index if slice_x_index is not None else x_dim // 2, 0, x_dim - 1))
+    r_min = int(np.clip(occupied_rows.min(), 0, z_dim - 1))
+    r_max = int(np.clip(occupied_rows.max(), 0, z_dim - 1))
+
+    # Shift axial center 10.0 mm posteriorly to cover body, both transverse processes, and spinous process
+    c_center_y = 0.5 * float(occupied_cols.min() + occupied_cols.max()) + (10.0 / max(sy, 1e-4))
+    center_rc = (c_center_y, float(mid_x))
+    spacing_yx = (sy, sx)
+
+    # LPS Z-axis: r_max is Superior, r_min is Inferior
+    z_upper = int(np.clip(round(r_min + 0.75 * (r_max - r_min)), 0, z_dim - 1))
+    z_mid = int(np.clip(round(r_min + 0.50 * (r_max - r_min)), 0, z_dim - 1))
+    z_lower = int(np.clip(round(r_min + 0.25 * (r_max - r_min)), 0, z_dim - 1))
+
+    out_size = (target_h, target_w)
+    ch0_hu = resample_fixed_fov_2d(
+        vol[z_upper, :, :].astype(np.float32), center_rc, fov_mm, spacing_yx, out_size, pad_value=-1024.0, is_mask=False
+    )
+    ch1_hu = resample_fixed_fov_2d(
+        vol[z_mid, :, :].astype(np.float32), center_rc, fov_mm, spacing_yx, out_size, pad_value=-1024.0, is_mask=False
+    )
+    ch2_hu = resample_fixed_fov_2d(
+        vol[z_lower, :, :].astype(np.float32), center_rc, fov_mm, spacing_yx, out_size, pad_value=-1024.0, is_mask=False
+    )
+    ax_mip_hu = np.max(vol[r_min:r_max + 1, :, :], axis=0).astype(np.float32)
+    ch3_hu = resample_fixed_fov_2d(
+        ax_mip_hu, center_rc, fov_mm, spacing_yx, out_size, pad_value=-1024.0, is_mask=False
+    )
+
+    ch0 = apply_ct_window(ch0_hu, BONE_WINDOW_LEVEL, BONE_WINDOW_WIDTH)
+    ch1 = apply_ct_window(ch1_hu, BONE_WINDOW_LEVEL, BONE_WINDOW_WIDTH)
+    ch2 = apply_ct_window(ch2_hu, BONE_WINDOW_LEVEL, BONE_WINDOW_WIDTH)
+    ch3 = apply_ct_window(ch3_hu, BONE_WINDOW_LEVEL, BONE_WINDOW_WIDTH)
+
+    if whole_vert_mask_3d is not None:
+        m3d = np.asarray(whole_vert_mask_3d, dtype=bool)
+        if m3d.ndim == 3 and m3d.shape == vol.shape:
+            proj_mask = np.any(m3d[r_min:r_max + 1, :, :], axis=0).astype(np.float32)
+            ch4 = resample_fixed_fov_2d(
+                proj_mask, center_rc, fov_mm, spacing_yx, out_size, pad_value=0.0, is_mask=True
+            )
+        else:
+            ch4 = np.zeros(out_size, dtype=np.float32)
+    else:
+        ch4 = np.zeros(out_size, dtype=np.float32)
+
+    roi_5d = np.stack([ch0, ch1, ch2, ch3, ch4], axis=0).astype(np.float32)
+    roi_5d = np.nan_to_num(roi_5d, nan=0.0, posinf=1.0, neginf=0.0)
     return np.clip(roi_5d, 0.0, 1.0)

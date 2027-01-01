@@ -296,6 +296,7 @@ def run_morphometry_and_classification(
                 sess = BodySession(
                     fp, lvl, 'Baseline', plane, ct_slice, valid_s, hint,
                     age_group='adult', parasagittal_slices=para, source_ct=ct_image,
+                    source_mask_3d=mask_img,
                 )
                 sess.auto_populate(approve=False, recompute_classification=False)
                 spine.add_session(sess)
@@ -847,6 +848,8 @@ def run_batch_diagnosis(
                 if enable_sequence_context:
                     if fold_id not in oof_seq_engines_by_fold:
                         seq_pt = Path(models_dir) / f'seq_context_fold_{fold_id}.pt'
+                        if not seq_pt.is_file():
+                            seq_pt = ROOT / 'models' / f'seq_context_fold_{fold_id}.pt'
                         oof_seq_engines_by_fold[fold_id] = seq_mod.get_sequence_context_engine(
                             model_path=seq_pt,
                             use_ensemble=False,

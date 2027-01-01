@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 CONCEPT_NAMES = ['p_pw', 'p_ep2', 'p_post_tb', 'p_ant_tb', 'p_trans', 'p_fracture']
 ORDINAL_CLASSES = ('Normal', 'A1', 'A3', 'A4', 'B2', 'C')
+ORDINAL_CLASSES_8 = ('Normal', 'A0', 'A1', 'A2', 'A3', 'A4', 'B2', 'C')
 
 
 class DepthwiseSeparableConv2d(nn.Module):
@@ -105,13 +106,16 @@ class DualStreamAOSpineNet(nn.Module):
         feature_dim: int = 128,
         tb_arch_only: bool = False,
         num_ordinal_classes: int = 6,
+        use_wide_axial: bool = False,
     ):
         super().__init__()
+        self.in_channels = int(in_channels)
         self.feature_dim = feature_dim
         self.tb_arch_only = bool(tb_arch_only)
         self.num_ordinal_classes = int(num_ordinal_classes)
-        self.body_encoder = StreamEncoder25D(in_channels=in_channels, feature_dim=feature_dim)
-        self.arch_encoder = StreamEncoder25D(in_channels=in_channels, feature_dim=feature_dim)
+        self.use_wide_axial = bool(use_wide_axial)
+        self.body_encoder = StreamEncoder25D(in_channels=self.in_channels, feature_dim=feature_dim)
+        self.arch_encoder = StreamEncoder25D(in_channels=self.in_channels, feature_dim=feature_dim)
 
         # Concept Heads
         self.head_pw = nn.Sequential(
@@ -147,7 +151,42 @@ class DualStreamAOSpineNet(nn.Module):
             nn.GELU(),
             nn.Linear(64, self.num_ordinal_classes),
         )
+        if self.use_wide_axial:
+            self._init_wide_axial_modules()
         self.is_trained_checkpoint: bool = False
+
+    def _init_wide_axial_modules(
+        self,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> None:
+        """Initialize the optional 3rd wide-axial branch and its A2/A0 heads."""
+        self.axial_encoder = StreamEncoder25D(in_channels=self.in_channels, feature_dim=self.feature_dim)
+        self.head_split = nn.Sequential(
+            nn.Linear(self.feature_dim * 2, 64),
+            nn.GELU(),
+            nn.Linear(64, 1),
+        )
+        self.head_process = nn.Sequential(
+            nn.Linear(self.feature_dim * 2, 64),
+            nn.GELU(),
+            nn.Linear(64, 1),
+        )
+        if device is not None or dtype is not None:
+            self.axial_encoder.to(device=device, dtype=dtype)
+            self.head_split.to(device=device, dtype=dtype)
+            self.head_process.to(device=device, dtype=dtype)
+        self.use_wide_axial = True
+
+    def _rebuild_head_ordinal(self, num_ordinal_classes: int) -> None:
+        """Rebuild head_ordinal output layer to match checkpoint class count (e.g. 6 vs 8)."""
+        ref_param = next(self.head_ordinal.parameters())
+        self.num_ordinal_classes = int(num_ordinal_classes)
+        self.head_ordinal = nn.Sequential(
+            nn.Linear(self.feature_dim * 2, 64),
+            nn.GELU(),
+            nn.Linear(64, self.num_ordinal_classes),
+        ).to(device=ref_param.device, dtype=ref_param.dtype)
 
     def _rebuild_head_tb(self, tb_arch_only: bool) -> None:
         """Rebuild head_tb input layer to match checkpoint architecture (128-d vs 256-d)."""
@@ -161,7 +200,7 @@ class DualStreamAOSpineNet(nn.Module):
         self.tb_arch_only = tb_arch_only
 
     def load_checkpoint(self, checkpoint_path: str | Path, map_location: str = 'cpu') -> None:
-        """Load model state_dict from a trained checkpoint file with legacy compatibility."""
+        """Load model state_dict from a trained checkpoint file with 2-branch/3-branch compatibility."""
         ckpt = torch.load(checkpoint_path, map_location=map_location)
         state_dict = ckpt['model_state_dict'] if isinstance(ckpt, dict) and 'model_state_dict' in ckpt else ckpt
 
@@ -172,6 +211,20 @@ class DualStreamAOSpineNet(nn.Module):
                 self._rebuild_head_tb(True)
             elif in_dim == self.feature_dim * 2 and self.tb_arch_only:
                 self._rebuild_head_tb(False)
+
+        ord_w = state_dict.get('head_ordinal.2.weight')
+        if ord_w is not None and int(ord_w.shape[0]) != self.num_ordinal_classes:
+            self._rebuild_head_ordinal(int(ord_w.shape[0]))
+
+        has_axial = 'axial_encoder.stem.0.weight' in state_dict
+        if has_axial and not self.use_wide_axial:
+            ref_param = next(self.body_encoder.parameters())
+            self._init_wide_axial_modules(device=ref_param.device, dtype=ref_param.dtype)
+        elif (not has_axial) and self.use_wide_axial:
+            for attr in ('axial_encoder', 'head_split', 'head_process'):
+                if hasattr(self, attr):
+                    delattr(self, attr)
+            self.use_wide_axial = False
 
         if 'head_ordinal.0.weight' in state_dict:
             self.load_state_dict(state_dict, strict=True)
@@ -189,6 +242,7 @@ class DualStreamAOSpineNet(nn.Module):
         self,
         body_roi: torch.Tensor,
         arch_roi: torch.Tensor,
+        axial_roi: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Forward pass extracting anatomical features and concept logits.
 
@@ -198,6 +252,8 @@ class DualStreamAOSpineNet(nn.Module):
             Batch of Body & Canal 2.5D ROIs of shape (B, 5, 128, 128).
         arch_roi : torch.Tensor
             Batch of Posterior Arch 2.5D ROIs of shape (B, 5, 128, 128).
+        axial_roi : torch.Tensor, optional
+            Batch of Wide-Axial 2.5D ROIs of shape (B, 5, 128, 128) when use_wide_axial=True.
 
         Returns
         -------
@@ -219,7 +275,7 @@ class DualStreamAOSpineNet(nn.Module):
         logits_trans = self.head_trans(f_joint)
         logits_ordinal = self.head_ordinal(f_joint)
 
-        return {
+        out = {
             'logits_pw': logits_pw,
             'logits_ep2': logits_ep2,
             'logits_fracture': logits_fracture,
@@ -229,12 +285,20 @@ class DualStreamAOSpineNet(nn.Module):
             'f_body': f_body,
             'f_arch': f_arch,
         }
+        if self.use_wide_axial:
+            ax_in = torch.zeros_like(body_roi) if axial_roi is None else axial_roi
+            f_axial = self.axial_encoder(ax_in)
+            out['f_axial'] = f_axial
+            out['logits_split'] = self.head_split(torch.cat([f_body, f_axial], dim=-1))
+            out['logits_process'] = self.head_process(torch.cat([f_arch, f_axial], dim=-1))
+        return out
 
     @torch.no_grad()
     def predict_concept_probabilities(
         self,
         body_roi: torch.Tensor | np.ndarray,
         arch_roi: torch.Tensor | np.ndarray,
+        axial_roi: torch.Tensor | np.ndarray | None = None,
     ) -> list[dict[str, float]] | dict[str, float]:
         """Predict calibrated anatomical concept probabilities clipped to [0.01, 0.99].
 
@@ -262,7 +326,17 @@ class DualStreamAOSpineNet(nn.Module):
         b_t = b_t.to(device)
         a_t = a_t.to(device)
 
-        out = self.forward(b_t, a_t)
+        ax_t: torch.Tensor | None = None
+        if axial_roi is not None:
+            if isinstance(axial_roi, np.ndarray):
+                ax_t = torch.from_numpy(axial_roi.astype(np.float32))
+            else:
+                ax_t = axial_roi.float()
+            if ax_t.ndim == 3:
+                ax_t = ax_t.unsqueeze(0)
+            ax_t = ax_t.to(device)
+
+        out = self.forward(b_t, a_t, axial_roi=ax_t) if self.use_wide_axial else self.forward(b_t, a_t)
 
         p_pw = torch.clamp(torch.sigmoid(out['logits_pw']).squeeze(-1), 0.01, 0.99).cpu().numpy()
         p_ep2 = torch.clamp(torch.sigmoid(out['logits_ep2']).squeeze(-1), 0.01, 0.99).cpu().numpy()
@@ -278,6 +352,17 @@ class DualStreamAOSpineNet(nn.Module):
         p_tb = np.atleast_1d(p_tb)
         p_trans = np.atleast_1d(p_trans)
 
+        if self.use_wide_axial and 'logits_split' in out and 'logits_process' in out:
+            p_split_arr = np.atleast_1d(
+                torch.clamp(torch.sigmoid(out['logits_split']).squeeze(-1), 0.01, 0.99).cpu().numpy()
+            )
+            p_proc_arr = np.atleast_1d(
+                torch.clamp(torch.sigmoid(out['logits_process']).squeeze(-1), 0.01, 0.99).cpu().numpy()
+            )
+        else:
+            p_split_arr = np.zeros(b_size, dtype=np.float32)
+            p_proc_arr = np.zeros(b_size, dtype=np.float32)
+
         results = []
         for i in range(b_size):
             tb_val = float(round(float(p_tb[i]), 4))
@@ -288,6 +373,8 @@ class DualStreamAOSpineNet(nn.Module):
                 'p_ant_tb': 0.01,  # Anterior tension band evaluated geometrically / secondary
                 'p_trans': float(round(float(p_trans[i]), 4)),
                 'p_fracture': float(round(float(p_frac[i]), 4)),
+                'p_split': float(round(float(p_split_arr[i]), 4)),
+                'p_process': float(round(float(p_proc_arr[i]), 4)),
             })
 
         if was_single:
@@ -464,10 +551,15 @@ class BatchedCPUInferenceEngine:
         self.model = model
         self.model.eval()
 
+    @property
+    def use_wide_axial(self) -> bool:
+        return bool(getattr(self.model, 'use_wide_axial', False))
+
     def predict_batch(
         self,
         body_rois: Sequence[np.ndarray] | np.ndarray,
         arch_rois: Sequence[np.ndarray] | np.ndarray,
+        axial_rois: Sequence[np.ndarray] | np.ndarray | None = None,
     ) -> tuple[list[dict[str, float]], float]:
         """Run batched inference across all vertebrae in session (e.g. B=8 for T10-L5).
 
@@ -488,7 +580,11 @@ class BatchedCPUInferenceEngine:
         else:
             arch_batch = arch_rois
 
-        probs = self.model.predict_concept_probabilities(body_batch, arch_batch)
+        axial_batch = None
+        if axial_rois is not None:
+            axial_batch = np.stack(axial_rois, axis=0) if isinstance(axial_rois, (list, tuple)) else axial_rois
+
+        probs = self.model.predict_concept_probabilities(body_batch, arch_batch, axial_roi=axial_batch)
         if isinstance(probs, dict):
             probs = [probs]
 
@@ -510,10 +606,15 @@ class EnsembleCPUInferenceEngine:
         self.num_models = len(model_list)
         self._engines = [BatchedCPUInferenceEngine(m) for m in model_list]
 
+    @property
+    def use_wide_axial(self) -> bool:
+        return any(bool(getattr(m, 'use_wide_axial', False)) for m in self.models)
+
     def predict_batch(
         self,
         body_rois: Sequence[np.ndarray] | np.ndarray,
         arch_rois: Sequence[np.ndarray] | np.ndarray,
+        axial_rois: Sequence[np.ndarray] | np.ndarray | None = None,
     ) -> tuple[list[dict[str, float]], float]:
         """Run batched ensemble inference and return mean clipped probabilities."""
         if len(body_rois) == 0:
@@ -522,16 +623,24 @@ class EnsembleCPUInferenceEngine:
         t0 = time.perf_counter()
         all_member_probs: list[list[dict[str, float]]] = []
         for eng in self._engines:
-            m_probs, _ = eng.predict_batch(body_rois, arch_rois)
+            m_probs, _ = eng.predict_batch(body_rois, arch_rois, axial_rois=axial_rois)
             all_member_probs.append(m_probs)
 
         n_items = len(all_member_probs[0])
+        has_axial = self.use_wide_axial
         averaged_probs: list[dict[str, float]] = []
         for idx in range(n_items):
             item_probs: dict[str, float] = {}
             for key in CONCEPT_NAMES:
                 mean_val = sum(m_probs[idx][key] for m_probs in all_member_probs) / self.num_models
                 item_probs[key] = round(float(np.clip(mean_val, 0.01, 0.99)), 4)
+            if has_axial:
+                for key in ('p_split', 'p_process'):
+                    mean_val = sum(float(m_probs[idx].get(key, 0.0)) for m_probs in all_member_probs) / self.num_models
+                    item_probs[key] = round(float(np.clip(mean_val, 0.01, 0.99)), 4)
+            else:
+                item_probs['p_split'] = 0.0
+                item_probs['p_process'] = 0.0
             averaged_probs.append(item_probs)
 
         total_latency_sec = time.perf_counter() - t0

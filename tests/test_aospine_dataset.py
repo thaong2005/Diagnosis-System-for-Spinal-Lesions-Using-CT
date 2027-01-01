@@ -7,10 +7,12 @@ from spinal_ct.aospine_dataset import (
     apply_ct_window,
     extract_body_canal_roi_25d,
     extract_posterior_arch_roi_25d,
+    extract_wide_axial_roi_25d,
     BONE_WINDOW_LEVEL,
     BONE_WINDOW_WIDTH,
     SOFT_TISSUE_WINDOW_LEVEL,
     SOFT_TISSUE_WINDOW_WIDTH,
+    DEFAULT_WIDE_AXIAL_FOV_MM,
 )
 from spinal_ct.prototype_bank import (
     extract_roi_prototype_features,
@@ -135,6 +137,176 @@ class TestAOSpineDataset(unittest.TestCase):
         self.assertEqual(roi_5d.dtype, np.float32)
         self.assertGreaterEqual(float(roi_5d.min()), 0.0)
         self.assertLessEqual(float(roi_5d.max()), 1.0)
+
+
+class TestWideAxialROIAndMILSplits(unittest.TestCase):
+    """Unit tests for Stage 6 Wide-Axial 140mm ROI extraction and weak-bag stratification."""
+
+    def test_extract_wide_axial_roi_3d_with_mask_and_mip(self):
+        vol = np.full((60, 160, 160), -1000.0, dtype=np.float32)
+        # Vertebral body spanning Z=[20..40], Y=[55..85], X=[65..95]
+        vol[20:40, 55:85, 65:95] = 350.0
+        # High-HU bilateral transverse processes visible in MIP at Z=30..33
+        vol[30:33, 85:95, 35:65] = 900.0
+        vol[30:33, 85:95, 95:125] = 900.0
+
+        body_mask = np.zeros((60, 160), dtype=bool)
+        body_mask[20:40, 55:85] = True
+
+        whole_mask_3d = np.zeros_like(vol, dtype=bool)
+        whole_mask_3d[20:40, 55:85, 65:95] = True
+        whole_mask_3d[30:33, 85:95, 35:125] = True
+
+        roi = extract_wide_axial_roi_25d(
+            vol,
+            body_mask,
+            (1.0, 1.0, 1.0),
+            whole_vert_mask_3d=whole_mask_3d,
+            slice_x_index=80,
+            target_size=(128, 128),
+            fov_mm=DEFAULT_WIDE_AXIAL_FOV_MM,
+        )
+
+        self.assertEqual(roi.shape, (5, 128, 128))
+        self.assertEqual(roi.dtype, np.float32)
+        self.assertTrue(np.isfinite(roi).all())
+        self.assertGreaterEqual(float(roi.min()), 0.0)
+        self.assertLessEqual(float(roi.max()), 1.0)
+        # Ch 3 MIP should show brighter transverse process signal than Ch 0 upper 1/4 slice (Z=35)
+        self.assertGreater(float(roi[3].max()), float(roi[0].max()))
+        # Ch 4 mask projection should be populated
+        self.assertGreater(float(roi[4].sum()), 50.0)
+
+    def test_extract_wide_axial_roi_3d_without_whole_mask(self):
+        vol = np.full((50, 120, 120), -500.0, dtype=np.float32)
+        vol[15:35, 40:70, 45:75] = 400.0
+        body_mask = np.zeros((50, 120), dtype=bool)
+        body_mask[15:35, 40:70] = True
+
+        roi = extract_wide_axial_roi_25d(vol, body_mask, (1.0, 1.0, 1.0), whole_vert_mask_3d=None)
+        self.assertEqual(roi.shape, (5, 128, 128))
+        self.assertTrue(np.isfinite(roi).all())
+        self.assertGreater(float(roi[:4].max()), 0.0)
+        self.assertEqual(float(roi[4].sum()), 0.0)
+
+    def test_extract_wide_axial_roi_2d_and_empty_mask_fallback(self):
+        ct_2d = np.full((80, 80), 200.0, dtype=np.float32)
+        mask_2d = np.zeros((80, 80), dtype=bool)
+        mask_2d[20:50, 20:50] = True
+
+        roi_2d = extract_wide_axial_roi_25d(ct_2d, mask_2d, (1.0, 1.0))
+        self.assertEqual(roi_2d.shape, (5, 128, 128))
+        self.assertEqual(roi_2d.dtype, np.float32)
+        self.assertEqual(float(np.abs(roi_2d).sum()), 0.0)
+
+        vol = np.full((40, 80, 80), 200.0, dtype=np.float32)
+        empty_mask = np.zeros((40, 80), dtype=bool)
+        roi_empty = extract_wide_axial_roi_25d(vol, empty_mask, (1.0, 1.0, 1.0))
+        self.assertEqual(roi_empty.shape, (5, 128, 128))
+        self.assertEqual(float(np.abs(roi_empty).sum()), 0.0)
+
+    def test_body_session_extract_wide_axial_roi_2d_and_sitk_3d(self):
+        import SimpleITK as sitk
+        from spinal_ct.body_region import BodyPlane
+        from spinal_ct.morphometry import BodySession
+
+        plane = BodyPlane((0.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0), (80, 60))
+        ct_2d = np.full((60, 80), 150.0, dtype=np.float32)
+        valid = np.ones((60, 80), dtype=bool)
+        mask = np.zeros((60, 80), dtype=bool)
+        mask[20:40, 25:55] = True
+
+        # 2D session fallback -> zeros
+        sess_2d = BodySession('fp_2d', 'L1', 'Baseline', plane, ct_2d, valid, mask, mask=mask)
+        roi_2d = sess_2d.extract_wide_axial_roi()
+        self.assertEqual(roi_2d.shape, (5, 128, 128))
+        self.assertEqual(roi_2d.dtype, np.float32)
+        self.assertEqual(float(np.abs(roi_2d).sum()), 0.0)
+
+        # 3D SimpleITK source_ct session -> populated Bone Window channels
+        vol = np.full((60, 80, 80), -500.0, dtype=np.float32)
+        vol[20:40, 25:55, 25:55] = 450.0
+        img_3d = sitk.GetImageFromArray(vol)
+        img_3d.SetSpacing((1.0, 1.0, 1.0))
+        img_3d.SetOrigin((-40.0, 0.0, 0.0))
+
+        sess_3d = BodySession('fp_3d', 'L1', 'Baseline', plane, ct_2d, valid, mask, mask=mask, source_ct=img_3d)
+        roi_3d = sess_3d.extract_wide_axial_roi()
+        self.assertEqual(roi_3d.shape, (5, 128, 128))
+        self.assertEqual(roi_3d.dtype, np.float32)
+        self.assertTrue(np.isfinite(roi_3d).all())
+        self.assertGreaterEqual(float(roi_3d.min()), 0.0)
+        self.assertLessEqual(float(roi_3d.max()), 1.0)
+        self.assertGreater(float(roi_3d[:4].max()), 0.4)
+        self.assertEqual(float(roi_3d[4].sum()), 0.0)
+
+    def test_weak_bag_stratified_splits_zero_leakage(self):
+        from scripts.prepare_aospine_mil_dataset import create_weak_bag_stratified_splits
+
+        bags = (
+            [{'patient_id': f'w_a0_{i}', 'patient_label': 'A0'} for i in range(16)]
+            + [{'patient_id': f'w_a1_{i}', 'patient_label': 'A1'} for i in range(18)]
+            + [{'patient_id': f'w_a2_{i}', 'patient_label': 'A2'} for i in range(4)]
+            + [{'patient_id': f'w_c_{i}', 'patient_label': 'C'} for i in range(5)]
+        )
+        splits = create_weak_bag_stratified_splits(bags, n_splits=5, seed=42)
+        self.assertEqual(len(splits), 5)
+
+        seen_val = set()
+        for f in splits:
+            tr = set(f['weak_train_bags'])
+            va = set(f['weak_val_bags'])
+            self.assertEqual(tr & va, set())
+            self.assertEqual(len(tr) + len(va), 43)
+            self.assertEqual(va & seen_val, set())
+            seen_val |= va
+            self.assertEqual(f['weak_val_class_counts'].get('C', 0), 1)
+        self.assertEqual(len(seen_val), 43)
+
+    def test_body_session_source_mask_3d_filters_exact_level_label(self):
+        import SimpleITK as sitk
+        from spinal_ct.body_region import BodyPlane
+        from spinal_ct.localization import LEVELS
+        from spinal_ct.morphometry import BodySession
+
+        l1_id = LEVELS.index('L1') + 1
+        l2_id = LEVELS.index('L2') + 1
+
+        plane = BodyPlane((0.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0), (80, 60))
+        ct_2d = np.full((60, 80), 150.0, dtype=np.float32)
+        valid = np.ones((60, 80), dtype=bool)
+        mask_2d = np.zeros((60, 80), dtype=bool)
+        mask_2d[20:40, 25:55] = True
+
+        vol = np.full((60, 80, 80), -500.0, dtype=np.float32)
+        vol[20:40, 25:55, 25:55] = 450.0
+        img_3d = sitk.GetImageFromArray(vol)
+        img_3d.SetSpacing((1.0, 1.0, 1.0))
+        img_3d.SetOrigin((-40.0, 0.0, 0.0))
+
+        # Multi-label mask: L1 inside central slab (X=25..55), L2 in far lateral region only (X=5..15)
+        m_arr = np.zeros((60, 80, 80), dtype=np.uint16)
+        m_arr[20:40, 25:55, 30:50] = l1_id
+        m_arr[20:40, 25:55, 5:15] = l2_id
+        mask_img = sitk.GetImageFromArray(m_arr)
+        mask_img.CopyInformation(img_3d)
+
+        sess_l1 = BodySession(
+            'fp_l1', 'L1', 'Baseline', plane, ct_2d, valid, mask_2d,
+            mask=mask_2d, source_ct=img_3d, source_mask_3d=mask_img,
+        )
+        roi_l1 = sess_l1.extract_wide_axial_roi()
+        self.assertGreater(float(roi_l1[4].sum()), 50.0)
+        # Only L1 should be present (right/left far edge cols belong to L2 and must remain 0)
+        self.assertEqual(float(roi_l1[4, :, :40].sum()), 0.0)
+
+        # Level with no voxels in source_mask_3d -> Ch 4 all zero
+        sess_l3 = BodySession(
+            'fp_l3', 'L3', 'Baseline', plane, ct_2d, valid, mask_2d,
+            mask=mask_2d, source_ct=img_3d, source_mask_3d=mask_img,
+        )
+        roi_l3 = sess_l3.extract_wide_axial_roi()
+        self.assertEqual(float(roi_l3[4].sum()), 0.0)
 
 
 class TestAOSpineConceptMapping(unittest.TestCase):

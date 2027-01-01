@@ -503,6 +503,7 @@ def evaluate_aospine_decision_tree(
     s_ep2 = probs['p_ep2']
     s_frac = probs['p_fracture']
     s_split = probs.get('p_split', 0.0)
+    s_process = float(probs.get('p_process', 0.0))
 
     isp_ratio = float(metrics.get('isp_ratio', 1.0))
 
@@ -535,8 +536,8 @@ def evaluate_aospine_decision_tree(
         'B2': (1.0 - s_c) * (1.0 - s_ant_tb) * s_b2_eff if (s_frac >= 0.40 or s_c >= 0.40) else 0.0,
         'A4': rem_a * s_frac * s_pw * s_ep2,
         'A3': rem_a * s_frac * s_pw * (1.0 - s_ep2),
-        'A0': rem_a * (1.0 - s_frac) * 0.05,
-        'Normal': rem_norm * (1.0 - s_frac),
+        'A0': rem_a * (1.0 - s_frac) * s_process if s_process > 0.0 else rem_a * (1.0 - s_frac) * 0.05,
+        'Normal': rem_norm * (1.0 - s_frac) * (1.0 - s_process) if s_process > 0.0 else rem_norm * (1.0 - s_frac),
     }
 
     # A1 vs A2 routing: only activate A2 branch when explicit coronal split is present (> 2.0 mm)
@@ -818,6 +819,17 @@ def rank_and_classify_spine(
         cls_name = ev['predicted_class']
         lvl = str(ev.get('level', '')).upper()
         is_ref_level = (lvl in ANATOMICAL_REFERENCE_LEVELS or ev.get('ai_mode') == 'anatomical_reference')
+        s_proc_ev = float((ev.get('concept_probs') or {}).get('p_process', 0.0))
+        if (
+            cls_name == 'A0'
+            and s_proc_ev >= 0.50
+            and not ev.get('is_indeterminate')
+            and not is_ref_level
+            and not ev.get('is_fov_truncated', False)
+        ):
+            ev['lesion_severity_score'] = round(0.15 * s_proc_ev, 4)
+            ev['localization_score'] = round(0.20 * s_proc_ev, 4)
+            continue
         if (
             cls_name in (
                 'Normal',

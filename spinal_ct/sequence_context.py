@@ -599,7 +599,7 @@ def apply_sequence_context_refinement(
 
         # Strict Normal preservation for healthy / A0 / indeterminate vertebrae
         if base_cls in ('Normal', 'A0') or ev.get('is_indeterminate', False) or base_loc_val <= 0.0:
-            ev['localization_score'] = 0.0 if base_cls in ('Normal', 'A0') else round(base_loc_val, 4)
+            ev['localization_score'] = 0.0 if base_cls == 'Normal' else round(base_loc_val, 4)
             fd['sequence_context'] = {
                 'applied': True,
                 'mode': mode_tag,

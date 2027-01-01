@@ -1938,12 +1938,15 @@ class BodySession:
     doctor_confirmed_class: str | None = None
     _cached_rois_sig: str | None = None
     _cached_rois: tuple | None = None
+    _cached_wide_axial_sig: str | None = None
+    _cached_wide_axial_roi: np.ndarray | None = None
     _cached_dl_sig: str | None = None
     _cached_dl_probs: dict | None = None
     _cached_proto_sig: str | None = None
     _cached_proto_result: dict | None = None
     parasagittal_slices: list[np.ndarray] | None = None
     source_ct: Any | None = field(default=None, repr=False)
+    source_mask_3d: Any | None = field(default=None, repr=False)
 
     def __post_init__(self):
         shape = tuple(self.plane.size_xy[::-1])
@@ -1970,6 +1973,8 @@ class BodySession:
         self.result = None
         self._cached_rois_sig = None
         self._cached_rois = None
+        self._cached_wide_axial_sig = None
+        self._cached_wide_axial_roi = None
         self._cached_dl_sig = None
         self._cached_dl_probs = None
         self._cached_proto_sig = None
@@ -2094,6 +2099,138 @@ class BodySession:
             return self._cached_rois
         except Exception:
             return None
+
+    def extract_wide_axial_roi(
+        self,
+        *,
+        whole_vert_mask_3d: Any | None = None,
+        target_size: tuple[int, int] = (128, 128),
+        fov_mm: float | None = None,
+    ) -> np.ndarray:
+        """Extract 5-channel 2.5D Wide-Axial ROI (140 mm FOV) from 3D source_ct with safe zero fallback."""
+        from spinal_ct.aospine_dataset import (
+            BONE_WINDOW_LEVEL,
+            BONE_WINDOW_WIDTH,
+            DEFAULT_WIDE_AXIAL_FOV_MM,
+            apply_ct_window,
+            extract_wide_axial_roi_25d,
+        )
+
+        target_h, target_w = int(target_size[0]), int(target_size[1])
+        eff_fov = DEFAULT_WIDE_AXIAL_FOV_MM if fov_mm is None else float(fov_mm)
+        if self.mask is None or not self.mask.any() or self.plane is None or self.ct is None:
+            return np.zeros((5, target_h, target_w), dtype=np.float32)
+
+        use_cache = (
+            whole_vert_mask_3d is None
+            and (target_h, target_w) == (128, 128)
+            and abs(eff_fov - DEFAULT_WIDE_AXIAL_FOV_MM) < 1e-6
+        )
+        sig = self._signature()
+        if use_cache and getattr(self, '_cached_wide_axial_sig', None) == sig and getattr(self, '_cached_wide_axial_roi', None) is not None:
+            return self._cached_wide_axial_roi
+
+        try:
+            source_ct = getattr(self, 'source_ct', None)
+            spacing = getattr(self.plane, 'spacing_xy_mm', (1.0, 1.0))
+            sx_p, sy_p = spacing_xy(spacing)
+
+            if source_ct is not None and hasattr(source_ct, 'GetSpacing'):
+                occ_rows, occ_cols = np.where(self.mask)
+                if len(occ_rows) == 0:
+                    return np.zeros((5, target_h, target_w), dtype=np.float32)
+
+                r_min, r_max = int(occ_rows.min()), int(occ_rows.max())
+                c_center_px = 0.5 * float(occ_cols.min() + occ_cols.max()) + 10.0 / max(sx_p, 1e-4)
+                u_vec = np.asarray(self.plane.u_lps, dtype=float)
+                v_vec = np.asarray(self.plane.v_lps, dtype=float)
+                normal = np.cross(u_vec, v_vec)
+                normal = normal / max(float(np.linalg.norm(normal)), 1e-8)
+
+                n_z = max(1, min(64, r_max - r_min + 1))
+                span_mm = float(r_max - r_min) * sy_p
+                dz_mm = (span_mm / float(n_z - 1)) if (n_z > 1 and span_mm > 0.0) else max(sy_p, 1.0)
+                ax_bottom_center_lps = np.asarray(
+                    self.plane.point_lps((c_center_px * sx_p, float(r_min) * sy_p)),
+                    dtype=float,
+                )
+                px_mm = eff_fov / float(target_w)
+                py_mm = eff_fov / float(target_h)
+                slab_origin = (
+                    ax_bottom_center_lps
+                    + (-0.5 * eff_fov + 0.5 * px_mm) * normal
+                    + (-0.5 * eff_fov + 0.5 * py_mm) * u_vec
+                )
+                slab_ref = sitk.Image([target_w, target_h, n_z], sitk.sitkFloat32)
+                slab_ref.SetOrigin(slab_origin.tolist())
+                slab_ref.SetSpacing([px_mm, py_mm, dz_mm])
+                slab_ref.SetDirection(np.column_stack((normal, u_vec, v_vec)).ravel().tolist())
+
+                slab_img = sitk.Resample(
+                    source_ct, slab_ref, sitk.Transform(), sitk.sitkLinear, -1024.0, sitk.sitkFloat32
+                )
+                slab_hu = sitk.GetArrayFromImage(slab_img).astype(np.float32)
+
+                ch0 = apply_ct_window(slab_hu[int(round(0.75 * (n_z - 1)))], BONE_WINDOW_LEVEL, BONE_WINDOW_WIDTH)
+                ch1 = apply_ct_window(slab_hu[int(round(0.50 * (n_z - 1)))], BONE_WINDOW_LEVEL, BONE_WINDOW_WIDTH)
+                ch2 = apply_ct_window(slab_hu[int(round(0.25 * (n_z - 1)))], BONE_WINDOW_LEVEL, BONE_WINDOW_WIDTH)
+                ch3 = apply_ct_window(np.max(slab_hu, axis=0), BONE_WINDOW_LEVEL, BONE_WINDOW_WIDTH)
+
+                if whole_vert_mask_3d is not None and hasattr(whole_vert_mask_3d, 'GetSpacing'):
+                    m_slab = sitk.Resample(
+                        sitk.Cast(whole_vert_mask_3d, sitk.sitkUInt8),
+                        slab_ref,
+                        sitk.Transform(),
+                        sitk.sitkNearestNeighbor,
+                        0,
+                        sitk.sitkUInt8,
+                    )
+                    ch4 = (np.max(sitk.GetArrayFromImage(m_slab), axis=0) > 0).astype(np.float32)
+                elif (
+                    whole_vert_mask_3d is None
+                    and getattr(self, 'source_mask_3d', None) is not None
+                    and hasattr(self.source_mask_3d, 'GetSpacing')
+                    and str(self.level).upper() in LEVELS
+                ):
+                    lvl_idx = LEVELS.index(str(self.level).upper()) + 1
+                    m_slab = sitk.Resample(
+                        sitk.Cast(self.source_mask_3d, sitk.sitkUInt16),
+                        slab_ref,
+                        sitk.Transform(),
+                        sitk.sitkNearestNeighbor,
+                        0,
+                        sitk.sitkUInt16,
+                    )
+                    ch4 = np.any(sitk.GetArrayFromImage(m_slab) == lvl_idx, axis=0).astype(np.float32)
+                else:
+                    ch4 = np.zeros((target_h, target_w), dtype=np.float32)
+
+                roi = np.stack([ch0, ch1, ch2, ch3, ch4], axis=0).astype(np.float32)
+                roi = np.clip(np.nan_to_num(roi, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+            elif isinstance(source_ct, np.ndarray) and source_ct.ndim == 3:
+                roi = extract_wide_axial_roi_25d(
+                    source_ct,
+                    self.mask,
+                    (1.0, sx_p, sy_p),
+                    whole_vert_mask_3d=whole_vert_mask_3d,
+                    target_size=(target_h, target_w),
+                    fov_mm=eff_fov,
+                )
+            else:
+                roi = extract_wide_axial_roi_25d(
+                    self.ct,
+                    self.mask,
+                    spacing,
+                    target_size=(target_h, target_w),
+                    fov_mm=eff_fov,
+                )
+
+            if use_cache:
+                self._cached_wide_axial_sig = sig
+                self._cached_wide_axial_roi = roi
+            return roi
+        except Exception:
+            return np.zeros((5, target_h, target_w), dtype=np.float32)
 
     def set_candidates(self, detection):
         # LoG is ancillary to area/height measurements on the unchanged body mask.
@@ -2498,7 +2635,11 @@ class BodySession:
                                     arch_rois.append(rois[1])
                     if sessions_to_infer:
                         try:
-                            batch_probs, _ = engine.predict_batch(body_rois, arch_rois)
+                            if bool(getattr(engine, 'use_wide_axial', False)):
+                                axial_rois = [s.extract_wide_axial_roi() for s in sessions_to_infer]
+                                batch_probs, _ = engine.predict_batch(body_rois, arch_rois, axial_rois=axial_rois)
+                            else:
+                                batch_probs, _ = engine.predict_batch(body_rois, arch_rois)
                             for sess, probs in zip(sessions_to_infer, batch_probs):
                                 if not custom_engine_supplied:
                                     sess._cached_dl_sig = sess._signature()
@@ -2635,7 +2776,12 @@ class BodySession:
                         rois = self.extract_dualstream_rois()
                         if rois is not None:
                             try:
-                                batch_probs, _ = engine.predict_batch([rois[0]], [rois[1]])
+                                if bool(getattr(engine, 'use_wide_axial', False)):
+                                    batch_probs, _ = engine.predict_batch(
+                                        [rois[0]], [rois[1]], axial_rois=[self.extract_wide_axial_roi()]
+                                    )
+                                else:
+                                    batch_probs, _ = engine.predict_batch([rois[0]], [rois[1]])
                                 if batch_probs:
                                     dl_concept = batch_probs[0]
                                     if not custom_engine_supplied:

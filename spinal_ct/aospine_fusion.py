@@ -596,6 +596,16 @@ def fuse_vertebra_concept_probabilities(
             f"Mid-Thoracic Regional Borderline Guard (level={level_str}, rel_coll={rel_coll:.2f}, ha={ha_hp:.2f}, hm={hm_hp:.2f}, delta_pw={delta_pw:.1f}mm: S_pw <= 0.25, S_frac <= 0.35)"
         )
 
+    dl_split = float(dl_probs_used.get('p_split', 0.0)) if dl_probs_used else 0.0
+    dl_proc = float(dl_probs_used.get('p_process', 0.0)) if dl_probs_used else 0.0
+    raw_split = max(float(p_rule.get('p_split', 0.0)), dl_split)
+    s_split = raw_split if raw_split >= 0.45 else 0.0
+    s_process = (
+        dl_proc
+        if (dl_proc >= 0.50 and (not is_clear_burst_body) and (trans_mm < effective_trans_thresh))
+        else 0.0
+    )
+
     fused_probs = {
         'p_pw': float(round(float(np.clip(s_pw, 0.01, 0.99)), 4)),
         'p_ep2': float(round(float(np.clip(s_ep2, 0.01, 0.99)), 4)),
@@ -603,7 +613,8 @@ def fuse_vertebra_concept_probabilities(
         'p_ant_tb': float(round(float(np.clip(s_ant_tb, 0.01, 0.99)), 4)),
         'p_trans': float(round(float(np.clip(s_trans, 0.01, 0.99)), 4)),
         'p_fracture': float(round(float(np.clip(s_frac, 0.01, 0.99)), 4)),
-        'p_split': p_rule.get('p_split', 0.0),
+        'p_split': float(round(s_split, 4)),
+        'p_process': float(round(s_process, 4)),
     }
     if p_anom_val is not None:
         fused_probs['p_anomaly'] = p_anom_val

@@ -770,6 +770,82 @@ class TestAOSpineRules(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpd:
             self.assertEqual(load_confidence_calibration_temperature(Path(tmpd) / 'missing.json'), 1.0)
 
+    def test_stage6_a0_and_a2_unlock_and_backward_compat(self):
+        """Stage 6: s_process=0.85 yields A0 with positive loc score; s_process=0.0 stays Normal/0.0; s_split=0.80 yields A2."""
+        from spinal_ct.aospine_fusion import fuse_vertebra_concept_probabilities
+        from spinal_ct.sequence_context import apply_sequence_context_refinement
+
+        intact_m = {
+            'level': 'L1', 'ha_hp_ratio': 0.98, 'hm_hp_ratio': 0.97,
+            'relative_collapse_ratio': 0.98, 'delta_posterior_mm': 0.0,
+            'isp_ratio': 1.02, 'translation_mm': 0.2, 'q_seg': 0.90,
+        }
+        # s_process = 0.85 on intact body -> A0 ranked above Normal with positive scores
+        p_a0 = {
+            'p_trans': 0.02, 'p_ant_tb': 0.01, 'p_post_tb': 0.02,
+            'p_pw': 0.02, 'p_ep2': 0.02, 'p_fracture': 0.05,
+            'p_split': 0.0, 'p_process': 0.85,
+        }
+        ranked_a0 = rank_and_classify_spine([intact_m], [p_a0])
+        top_a0 = ranked_a0['ranked_vertebrae'][0]
+        self.assertEqual(top_a0['predicted_class'], 'A0')
+        self.assertAlmostEqual(top_a0['lesion_severity_score'], round(0.15 * 0.85, 4), places=4)
+        self.assertAlmostEqual(top_a0['localization_score'], round(0.20 * 0.85, 4), places=4)
+        self.assertGreater(top_a0['localization_score'], 0.0)
+
+        # Verify sequence context preserves A0 localization_score (does not zero it out)
+        class _DummySeqEngine:
+            is_ensemble = False
+            def predict(self, feats, base_loc, base_probs_7):
+                return base_loc, base_probs_7, 0.1
+
+        m_norm2 = dict(intact_m, level='L2')
+        p_norm2 = dict(p_a0, p_process=0.0)
+        ranked_pair = rank_and_classify_spine([intact_m, m_norm2], [p_a0, p_norm2])
+        ref_pair = apply_sequence_context_refinement(
+            ranked_pair, enable_sequence_context=True, sequence_context_engine=_DummySeqEngine()
+        )
+        by_lvl = {v['level']: v for v in ref_pair['ranked_vertebrae']}
+        self.assertAlmostEqual(by_lvl['L1']['localization_score'], round(0.20 * 0.85, 4), places=4)
+        self.assertEqual(by_lvl['L2']['localization_score'], 0.0)
+
+        # s_process = 0.0 preserves legacy behavior (Normal, scores = 0.0)
+        p_leg = dict(p_a0, p_process=0.0)
+        top_leg = rank_and_classify_spine([intact_m], [p_leg])['ranked_vertebrae'][0]
+        self.assertEqual(top_leg['predicted_class'], 'Normal')
+        self.assertEqual(top_leg['lesion_severity_score'], 0.0)
+        self.assertEqual(top_leg['localization_score'], 0.0)
+
+        # s_split = 0.80 on fractured body with intact posterior wall -> A2
+        fx_m = dict(intact_m, level='L2', ha_hp_ratio=0.78, relative_collapse_ratio=0.84)
+        p_a2 = {
+            'p_trans': 0.02, 'p_ant_tb': 0.01, 'p_post_tb': 0.02,
+            'p_pw': 0.08, 'p_ep2': 0.10, 'p_fracture': 0.90,
+            'p_split': 0.80, 'p_process': 0.0,
+        }
+        res_a2 = evaluate_aospine_decision_tree(fx_m, fused_concept_probs=p_a2)
+        self.assertEqual(res_a2['predicted_class'], 'A2')
+
+        # Fusion gating checks
+        f_low, _ = fuse_vertebra_concept_probabilities(
+            intact_m, dl_probs={
+                'p_pw': 0.05, 'p_ep2': 0.05, 'p_post_tb': 0.05, 'p_ant_tb': 0.01,
+                'p_trans': 0.05, 'p_fracture': 0.05, 'p_split': 0.40, 'p_process': 0.70,
+            },
+        )
+        self.assertEqual(f_low['p_split'], 0.0)
+        self.assertAlmostEqual(f_low['p_process'], 0.70, places=4)
+
+        burst_m = dict(intact_m, delta_posterior_mm=3.5, relative_collapse_ratio=0.70)
+        f_burst, _ = fuse_vertebra_concept_probabilities(
+            burst_m, dl_probs={
+                'p_pw': 0.85, 'p_ep2': 0.80, 'p_post_tb': 0.05, 'p_ant_tb': 0.01,
+                'p_trans': 0.05, 'p_fracture': 0.92, 'p_split': 0.65, 'p_process': 0.90,
+            },
+        )
+        self.assertAlmostEqual(f_burst['p_split'], 0.65, places=4)
+        self.assertEqual(f_burst['p_process'], 0.0)
+
 
 if __name__ == '__main__':
     unittest.main()

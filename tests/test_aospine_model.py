@@ -9,6 +9,8 @@ import torch
 
 from spinal_ct.aospine_model import (
     CONCEPT_NAMES,
+    ORDINAL_CLASSES,
+    ORDINAL_CLASSES_8,
     AsymmetricEMDSquaredLoss,
     BatchedCPUInferenceEngine,
     DualStreamAOSpineNet,
@@ -411,6 +413,148 @@ class TestAOSpineModel(unittest.TestCase):
                 self.assertFalse(getattr(eng_fb, 'is_ensemble', False))
         finally:
             morph_mod._INFERENCE_ENGINE = prev_engine
+
+    def test_stage6_tristream_forward_probs_and_checkpoint_autodetect(self):
+        """Stage 6: 3-branch forward, axial_roi=None fallback, p_split/p_process, and 2<->3 branch loading."""
+        self.assertEqual(len(ORDINAL_CLASSES), 6)
+        self.assertEqual(ORDINAL_CLASSES_8, ('Normal', 'A0', 'A1', 'A2', 'A3', 'A4', 'B2', 'C'))
+
+        torch.manual_seed(13)
+        net3 = DualStreamAOSpineNet(
+            in_channels=5, feature_dim=32, tb_arch_only=False, num_ordinal_classes=8, use_wide_axial=True
+        )
+        net3.eval()
+        b = torch.randn(3, 5, 128, 128)
+        a = torch.randn(3, 5, 128, 128)
+        ax = torch.randn(3, 5, 128, 128)
+
+        with torch.no_grad():
+            out3 = net3(b, a, ax)
+            out3_none = net3(b, a, axial_roi=None)
+
+        for k in ('logits_split', 'logits_process', 'f_axial'):
+            self.assertIn(k, out3)
+            self.assertIn(k, out3_none)
+        self.assertEqual(out3['logits_split'].shape, (3, 1))
+        self.assertEqual(out3['logits_process'].shape, (3, 1))
+        self.assertEqual(out3['logits_ordinal'].shape, (3, 8))
+
+        probs3 = net3.predict_concept_probabilities(b, a, ax)
+        self.assertEqual(len(probs3), 3)
+        for p in probs3:
+            self.assertGreaterEqual(p['p_split'], 0.01)
+            self.assertLessEqual(p['p_split'], 0.99)
+            self.assertGreaterEqual(p['p_process'], 0.01)
+            self.assertLessEqual(p['p_process'], 0.99)
+
+        # 2-branch defaults p_split/p_process to 0.0
+        net2 = DualStreamAOSpineNet(in_channels=5, feature_dim=32, num_ordinal_classes=6, use_wide_axial=False)
+        probs2 = net2.predict_concept_probabilities(b, a)
+        for p in probs2:
+            self.assertEqual(p['p_split'], 0.0)
+            self.assertEqual(p['p_process'], 0.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            pt3 = tmp / 'tri.pt'
+            pt2 = tmp / 'dual.pt'
+            torch.save(net3.state_dict(), pt3)
+            torch.save(net2.state_dict(), pt2)
+
+            # Load 3-branch checkpoint into default 2-branch instance
+            loader3 = DualStreamAOSpineNet(in_channels=5, feature_dim=32)
+            loader3.load_checkpoint(pt3)
+            self.assertTrue(loader3.use_wide_axial)
+            self.assertEqual(loader3.num_ordinal_classes, 8)
+            self.assertEqual(loader3.head_ordinal[2].weight.shape[0], 8)
+
+            # Load 2-branch checkpoint into 3-branch instance
+            loader2 = DualStreamAOSpineNet(in_channels=5, feature_dim=32, num_ordinal_classes=8, use_wide_axial=True)
+            loader2.load_checkpoint(pt2)
+            self.assertFalse(loader2.use_wide_axial)
+            self.assertEqual(loader2.num_ordinal_classes, 6)
+            self.assertFalse(hasattr(loader2, 'axial_encoder'))
+
+            # Batched and Ensemble engines propagate use_wide_axial and axial_rois
+            eng_b = BatchedCPUInferenceEngine(loader3)
+            self.assertTrue(eng_b.use_wide_axial)
+            b_np, a_np, ax_np = b.numpy(), a.numpy(), ax.numpy()
+            p_b, _ = eng_b.predict_batch(b_np, a_np, axial_rois=ax_np)
+            self.assertEqual(len(p_b), 3)
+            self.assertGreater(p_b[0]['p_split'], 0.0)
+
+            ens3 = EnsembleCPUInferenceEngine([loader3, loader3])
+            self.assertTrue(ens3.use_wide_axial)
+            p_e, _ = ens3.predict_batch(b_np, a_np, axial_rois=ax_np)
+            self.assertAlmostEqual(p_e[0]['p_split'], p_b[0]['p_split'], places=4)
+            self.assertAlmostEqual(p_e[0]['p_process'], p_b[0]['p_process'], places=4)
+
+    def test_stage6_frozen_backbone_invariance_after_aux_step(self):
+        """Stage 6B: frozen backbone weights stay 100% identical while aux branch updates."""
+        from scripts.train_aospine_mil_8class import (
+            FROZEN_BACKBONE_MODULES,
+            TRAINABLE_AUX_MODULES,
+            _set_model_train_mode,
+            compute_strong_aux_loss,
+            compute_weak_aux_mil_loss,
+            freeze_dualstream_backbone,
+        )
+
+        torch.manual_seed(99)
+        model = DualStreamAOSpineNet(
+            in_channels=5, feature_dim=32, tb_arch_only=False, num_ordinal_classes=6, use_wide_axial=True
+        )
+        freeze_dualstream_backbone(model)
+        _set_model_train_mode(model, freeze_backbone=True)
+
+        frozen_snap = {
+            f'{m_name}.{p_name}': p.detach().clone()
+            for m_name in FROZEN_BACKBONE_MODULES
+            if getattr(model, m_name, None) is not None
+            for p_name, p in getattr(model, m_name).named_parameters()
+        }
+        aux_snap = {
+            f'{m_name}.{p_name}': p.detach().clone()
+            for m_name in TRAINABLE_AUX_MODULES
+            for p_name, p in getattr(model, m_name).named_parameters()
+        }
+
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(trainable_params, lr=1e-2)
+
+        b = torch.randn(3, 5, 128, 128)
+        a = torch.randn(3, 5, 128, 128)
+        ax = torch.randn(3, 5, 128, 128)
+        aux_mask = torch.tensor([1.0, 1.0, 0.0], dtype=torch.float32)
+
+        optimizer.zero_grad()
+        out_s = model(b, a, ax)
+        out_w = model(b, a, ax)
+        loss = compute_strong_aux_loss(out_s, aux_mask) + 0.5 * compute_weak_aux_mil_loss(
+            out_w, 'A0', tau=0.5, device=b.device
+        )
+        loss.backward()
+        optimizer.step()
+
+        # Verify class C yields exact zero loss and skipped gradient contribution
+        loss_c = compute_weak_aux_mil_loss(out_w, 'C', tau=0.5, device=b.device)
+        self.assertEqual(float(loss_c.item()), 0.0)
+
+        for m_name in FROZEN_BACKBONE_MODULES:
+            mod = getattr(model, m_name, None)
+            if mod is None:
+                continue
+            self.assertFalse(mod.training)
+            for p_name, p in mod.named_parameters():
+                self.assertIsNone(p.grad)
+                self.assertTrue(torch.equal(p.detach(), frozen_snap[f'{m_name}.{p_name}']))
+
+        any_aux_changed = any(
+            not torch.equal(p.detach(), aux_snap[f'{m_name}.{p_name}'])
+            for m_name in TRAINABLE_AUX_MODULES
+            for p_name, p in getattr(model, m_name).named_parameters()
+        )
+        self.assertTrue(any_aux_changed)
 
 
 if __name__ == '__main__':
